@@ -116,11 +116,11 @@ const TEXT_COLUMNS = { ebook: ['t', 'a'] };
 /** The exact-edition pass matches the ISBN column and nothing else. */
 const ISBN_COLUMNS = ['i'];
 
-const DEFAULT_EBOOK_FORMATS = 'epub,mobi,azw,azw3,fb2,djvu';
+const DEFAULT_EBOOK_FORMATS = 'epub,mobi,azw,azw3,fb2,djvu,pdf';
 
 /** Only formats BookOrbit accepts for the medium; anything else would be filtered out later. */
 const ALLOWED_FORMATS = {
-  ebook: ['epub', 'mobi', 'azw', 'azw3', 'fb2', 'djvu'],
+  ebook: ['epub', 'mobi', 'azw', 'azw3', 'fb2', 'djvu', 'pdf'],
 };
 
 /** How the catalogue spells a language against what a request states. */
@@ -189,7 +189,7 @@ const ISO_639_2_TO_1 = {
 
 export default {
   apiVersion: 1,
-  version: '2.1.0',
+  version: '2.2.0',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/main/updates/libgen.json',
     ed25519PublicKey: 'W2ER7l0MxMLSxNvfpF5uNg421kAuGxlwlkyFUcpzHrk',

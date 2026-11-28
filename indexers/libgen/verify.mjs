@@ -93,7 +93,7 @@ const query = {
 
 console.log('descriptor');
 ok('type slug', plugin.type === 'libgen');
-ok('plugin version', plugin.version === '2.1.0');
+ok('plugin version', plugin.version === '2.2.0');
 ok('signed update channel', /^https:\/\//.test(plugin.update?.manifestUrl ?? '') && /^[A-Za-z0-9_-]{43}$/.test(plugin.update?.ed25519PublicKey ?? ''));
 ok('no credential of any kind', plugin.requiresCredential === false && plugin.credentialKind === null);
 ok('resolveFile only', typeof plugin.resolveFile === 'function' && plugin.fetchTorrentFile === undefined);
@@ -101,6 +101,9 @@ ok('no seeding', plugin.seedsBack === false);
 ok('declares exact ISBN search', plugin.supportsIsbnSearch === true);
 ok('media kinds', JSON.stringify(plugin.mediaKinds) === '["ebook"]');
 ok('offers no setting for the retired comic medium', !plugin.settingsFields.some((field) => field.key === 'comicFormats'));
+const ebookFormats = plugin.settingsFields.find((field) => field.key === 'ebookFormats');
+ok('PDF is enabled by default', ebookFormats?.default.split(',').includes('pdf'));
+ok('PDF is an allowed ebook format', ebookFormats?.options.includes('pdf'));
 
 console.log('search against the live ebook page');
 {
@@ -127,7 +130,7 @@ console.log('search against the live ebook page');
   ok('seeders null not zero', first.seeders === null && first.leechers === null);
   ok('one file per release', first.primaryFileCount === 1);
   ok('links the file page on the configured mirror', /^https:\/\/libgen\.li\/file\.php\?id=\d+$/.test(first.infoUrl ?? ''), first.infoUrl);
-  ok('every row states a usable format', out.every((r) => ['epub', 'mobi', 'azw', 'azw3', 'fb2', 'djvu'].includes(r.format)));
+  ok('every row states a usable format', out.every((r) => ['epub', 'mobi', 'azw', 'azw3', 'fb2', 'djvu', 'pdf'].includes(r.format)));
   ok('every row carries an md5', out.every((r) => /^[a-f0-9]{32}$/.test(r.guid)));
   ok('no row has an empty title', out.every((r) => r.title.length > 0));
 
@@ -173,9 +176,23 @@ console.log('search options and failures');
   ok('a short page stops the paging', host.calls.length === 1, host.calls.length);
 }
 {
-  const host = makeHost(() => res(SEARCH_EBOOK));
+  const mobiPage = SEARCH_EBOOK.replace(/<td>epub<\/td>/i, '<td>mobi</td>');
+  const host = makeHost(() => res(mobiPage));
   const out = await plugin.search(query, cfg({ settings: { ebookFormats: 'mobi' } }), host);
+  ok('explicit mobi setting returns non-empty results', out.length > 0, out.length);
   ok('format setting narrows results', out.every((r) => r.format === 'mobi'));
+}
+{
+  const pdfPage = SEARCH_EBOOK.replace(/<td>epub<\/td>/i, '<td>pdf</td>');
+  const host = makeHost(() => res(pdfPage));
+  const out = await plugin.search(query, cfg({ settings: { ebookFormats: 'epub,mobi' } }), host);
+  ok('explicit formats without PDF exclude PDF results', !out.some((r) => r.format === 'pdf'), out.map((r) => r.format));
+}
+{
+  const pdfPage = SEARCH_EBOOK.replace(/<td>epub<\/td>/i, '<td>pdf</td>');
+  const host = makeHost(() => res(pdfPage));
+  const out = await plugin.search(query, cfg({ settings: { ebookFormats: 'pdf' } }), host);
+  ok('explicit PDF setting accepts PDF results', out.some((r) => r.format === 'pdf'), out.map((r) => r.format));
 }
 {
   const host = makeHost(() => res(SEARCH_EBOOK));
@@ -385,6 +402,13 @@ const release = { guid: 'e7c75dc2964ce80c19cb69140aae8614', title: 'Dune: A Nove
   ok('does not call the broken legacy resolver', host.calls.length === 0, host.calls);
   ok('filename from the release', file.fileName === 'Dune A Novel.epub', file.fileName);
   ok('format and size carried', file.format === 'epub' && file.sizeBytes === 702000);
+}
+{
+  const host = makeHost(() => {
+    throw new Error('resolveFile must not fetch the unreliable legacy endpoint');
+  });
+  const file = await plugin.resolveFile({ ...release, format: 'pdf' }, cfg(), host);
+  ok('PDF keeps its format and filename extension', file.format === 'pdf' && file.fileName === 'Dune A Novel.pdf', file);
 }
 {
   const host = makeHost(() => res(''));
