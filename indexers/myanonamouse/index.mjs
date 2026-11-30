@@ -163,6 +163,13 @@ export default {
       hint: 'Request a wedge when grabbing a torrent that is neither freeleech nor VIP. Each successful use spends one wedge from the account.',
       default: false,
     },
+    {
+      key: 'freeleechWedgeTorrentSizeThreshold',
+      type: 'number',
+      label: 'Use freeleech wedges for torrents larger than (MB)',
+      hint: 'Only request a freeleech wedge for torrents larger than this size (in MB). 0 will always request a wedge regardless of file size.',
+      default: 0,
+    }
   ],
 
   async search(query, config, host) {
@@ -204,10 +211,14 @@ export default {
     await authorizeSeedbox(config, host);
 
     let downloadUrl = release.downloadUrl;
-    if (config.settings?.useFreeleechWedges === true && release.freeleech === false && release.vipOnly === false) {
-      const url = new URL(downloadUrl);
-      url.searchParams.set('fl', '1');
-      downloadUrl = url.href;
+    if (config.settings?.useFreeleechWedges === true && release.freeleech === false && release.vipOnly === false) {      
+      // Only request a freeleech wedge if the torrent is larger than the configured threshold.
+      const threshold = config.settings?.freeleechWedgeTorrentSizeThreshold ?? 0;
+      if (release.sizeBytes >= threshold * 1024 * 1024) {
+        const url = new URL(downloadUrl);
+        url.searchParams.set('fl', '1');
+        downloadUrl = url.href;
+      }
     }
     const response = await fetchWithSession(config, host, downloadUrl, { method: 'GET' });
     const body = new Uint8Array(await response.arrayBuffer());

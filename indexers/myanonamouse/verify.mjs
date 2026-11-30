@@ -515,18 +515,20 @@ console.log('forget()');
 console.log('fetchTorrentFile()');
 {
   const plainUrl = 'https://mam.proxy.example/mam/tor/download.php?tid=481516';
-  for (const [name, setting, flags, wedge] of [
-    ['enabled for an ordinary release', true, { freeleech: false, vipOnly: false }, true],
-    ['unset', undefined, { freeleech: false, vipOnly: false }, false],
-    ['disabled', false, { freeleech: false, vipOnly: false }, false],
-    ['already freeleech', true, { freeleech: true, vipOnly: false }, false],
-    ['VIP', true, { freeleech: false, vipOnly: true }, false],
-    ['missing VIP status', true, { freeleech: false }, false],
-    ['missing freeleech status', true, { vipOnly: false }, false],
+  for (const [name, useFreeleech, threshold, flags, wedge] of [
+    ['enabled for an ordinary release with no threshold', true, 0, { freeleech: false, vipOnly: false, sizeBytes: 1024 * 1024 }, true],
+    ['enabled for an ordinary release with file larger than threshold', true, 2, { freeleech: false, vipOnly: false, sizeBytes: 3 * 1024 * 1024 }, true],
+    ['disabled for an ordinary release with file smaller than threshold', true, 1, { freeleech: false, vipOnly: false, sizeBytes: 512 * 1024 }, false],
+    ['unset', undefined, 0, { freeleech: false, vipOnly: false }, false],
+    ['disabled', false, 0, { freeleech: false, vipOnly: false }, false],
+    ['already freeleech', true, 0, { freeleech: true, vipOnly: false }, false],
+    ['VIP', true, 0, { freeleech: false, vipOnly: true }, false],
+    ['missing VIP status', true, 0, { freeleech: false }, false],
+    ['missing freeleech status', true, 0, { vipOnly: false }, false],
   ]) {
     const host = makeHost(() => bencode());
     const release = { downloadUrl: plainUrl, ...flags };
-    await plugin.fetchTorrentFile(release, cfg({ settings: { useFreeleechWedges: setting } }), host);
+    await plugin.fetchTorrentFile(release, cfg({ settings: { useFreeleechWedges: useFreeleech, freeleechWedgeTorrentSizeThreshold: threshold } }), host);
     ok(`wedge request: ${name}`, host.calls.length === 1 && host.calls[0] === (wedge ? plainUrl + '&fl=1' : plainUrl) && release.downloadUrl === plainUrl);
   }
 }
