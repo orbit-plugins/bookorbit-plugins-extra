@@ -104,8 +104,10 @@ ok('needs a session credential', plugin.requiresCredential === true && plugin.cr
 ok('carries ebooks and audiobooks', JSON.stringify(plugin.mediaKinds) === '["ebook","audiobook"]');
 ok('joins a swarm and uses categories', plugin.seedsBack === true && plugin.usesCategories === true);
 ok('targets the contract this build speaks', plugin.apiVersion === 1);
-ok('plugin version', plugin.version === '2.2.0');
+ok('plugin version', plugin.version === '2.3.0');
 ok('offers an opt-in wedge setting', plugin.settingsFields.some((field) => field.key === 'useFreeleechWedges' && field.type === 'boolean' && field.default === false));
+const wedgeThresholdField = plugin.settingsFields.find((field) => field.key === 'freeleechWedgeTorrentSizeThreshold');
+ok('offers a numeric wedge size threshold, defaulting to zero', wedgeThresholdField?.type === 'number' && wedgeThresholdField.default === 0);
 ok('signed update channel', plugin.update?.manifestUrl.endsWith('/updates/myanonamouse.json') && plugin.update.ed25519PublicKey.length === 43);
 ok('offers the seedbox toggle, off by default', plugin.settingsFields?.[0]?.key === 'dynamicSeedbox' && plugin.settingsFields[0].default === false);
 {
@@ -515,20 +517,30 @@ console.log('forget()');
 console.log('fetchTorrentFile()');
 {
   const plainUrl = 'https://mam.proxy.example/mam/tor/download.php?tid=481516';
-  for (const [name, useFreeleech, threshold, flags, wedge] of [
-    ['enabled for an ordinary release with no threshold', true, 0, { freeleech: false, vipOnly: false, sizeBytes: 1024 * 1024 }, true],
-    ['enabled for an ordinary release with file larger than threshold', true, 2, { freeleech: false, vipOnly: false, sizeBytes: 3 * 1024 * 1024 }, true],
-    ['disabled for an ordinary release with file smaller than threshold', true, 1, { freeleech: false, vipOnly: false, sizeBytes: 512 * 1024 }, false],
-    ['unset', undefined, 0, { freeleech: false, vipOnly: false }, false],
-    ['disabled', false, 0, { freeleech: false, vipOnly: false }, false],
-    ['already freeleech', true, 0, { freeleech: true, vipOnly: false }, false],
-    ['VIP', true, 0, { freeleech: false, vipOnly: true }, false],
-    ['missing VIP status', true, 0, { freeleech: false }, false],
-    ['missing freeleech status', true, 0, { vipOnly: false }, false],
+  const mebibyte = 1024 ** 2;
+  const ordinary = { freeleech: false, vipOnly: false, sizeBytes: mebibyte };
+  const unknownSize = { ...ordinary, sizeBytes: null };
+  for (const [name, useFreeleech, threshold, details, wedge] of [
+    ['enabled without a threshold', true, undefined, ordinary, true],
+    ['unknown size without a threshold', true, undefined, unknownSize, true],
+    ['unknown size with a zero threshold', true, 0, unknownSize, true],
+    ['unknown size with a positive threshold', true, 1, unknownSize, false],
+    ['one byte above the threshold', true, 1, { ...ordinary, sizeBytes: mebibyte + 1 }, true],
+    ['exactly at the threshold', true, 1, ordinary, false],
+    ['one byte below the threshold', true, 1, { ...ordinary, sizeBytes: mebibyte - 1 }, false],
+    ['negative threshold', true, -1, ordinary, false],
+    ['unset', undefined, 0, ordinary, false],
+    ['disabled', false, 0, ordinary, false],
+    ['already freeleech', true, 0, { ...ordinary, freeleech: true }, false],
+    ['VIP', true, 0, { ...ordinary, vipOnly: true }, false],
+    ['missing VIP status', true, 0, { freeleech: false, sizeBytes: mebibyte }, false],
+    ['missing freeleech status', true, 0, { vipOnly: false, sizeBytes: mebibyte }, false],
   ]) {
     const host = makeHost(() => bencode());
-    const release = { downloadUrl: plainUrl, ...flags };
-    await plugin.fetchTorrentFile(release, cfg({ settings: { useFreeleechWedges: useFreeleech, freeleechWedgeTorrentSizeThreshold: threshold } }), host);
+    const release = { downloadUrl: plainUrl, ...details };
+    const settings = { useFreeleechWedges: useFreeleech };
+    if (threshold !== undefined) settings.freeleechWedgeTorrentSizeThreshold = threshold;
+    await plugin.fetchTorrentFile(release, cfg({ settings }), host);
     ok(`wedge request: ${name}`, host.calls.length === 1 && host.calls[0] === (wedge ? plainUrl + '&fl=1' : plainUrl) && release.downloadUrl === plainUrl);
   }
 }
