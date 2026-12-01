@@ -132,7 +132,7 @@ const seedboxTouchedAt = new Map();
 
 export default {
   apiVersion: 1,
-  version: '2.3.0',
+  version: '2.4.0',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/main/updates/myanonamouse.json',
     ed25519PublicKey: 'W2ER7l0MxMLSxNvfpF5uNg421kAuGxlwlkyFUcpzHrk',
@@ -501,6 +501,7 @@ function toRelease(row, config) {
 
   const format = (row.filetype ?? row.filetypes)?.trim().toLowerCase();
   const author = readAuthor(row.author_info);
+  const narrators = readNarrators(row.narrator_info);
   const fileCount = toNumber(row.numfiles);
   const publishedAt = parseAdded(row.added);
   const audio = readAudio(row.mediainfo);
@@ -517,6 +518,8 @@ function toRelease(row, config) {
     ...(format ? { format } : {}),
     ...(row.lang_code ? { language: row.lang_code } : {}),
     ...(author ? { author } : {}),
+    // A host older than the field ignores it.
+    ...(narrators.length > 0 ? { narrators } : {}),
     ...(typeof row.isbn === 'string' && row.isbn.trim() ? { isbn: row.isbn.trim() } : {}),
     // The tracker states a delay of five to twenty minutes on this, so it marks a row in the
     // picker and is never filtered on.
@@ -595,6 +598,22 @@ function readAuthor(raw) {
     return names.length > 0 ? names.slice(0, 3).join(', ') : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Every reader the tracker names, in the same id-keyed map as the author. Unlike the author nothing
+ * is cut here: a series pack names one reader per book, and the host decides how many fit on a row.
+ */
+function readNarrators(raw) {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return [];
+    const names = Object.values(parsed).filter((name) => typeof name === 'string' && name.trim()).map((name) => name.trim());
+    return [...new Set(names)];
+  } catch {
+    return [];
   }
 }
 

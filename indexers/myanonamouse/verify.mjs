@@ -87,6 +87,7 @@ const ROW = {
   lang_code: 'ENG',
   added: '2024-01-31 07:14:22',
   author_info: '{"1234":"Andy Weir"}',
+  narrator_info: '{"5678":"Ray Porter"}',
   free: '0',
   fl_vip: '0',
   personal_freeleech: '0',
@@ -104,7 +105,7 @@ ok('needs a session credential', plugin.requiresCredential === true && plugin.cr
 ok('carries ebooks and audiobooks', JSON.stringify(plugin.mediaKinds) === '["ebook","audiobook"]');
 ok('joins a swarm and uses categories', plugin.seedsBack === true && plugin.usesCategories === true);
 ok('targets the contract this build speaks', plugin.apiVersion === 1);
-ok('plugin version', plugin.version === '2.3.0');
+ok('plugin version', plugin.version === '2.4.0');
 ok('offers an opt-in wedge setting', plugin.settingsFields.some((field) => field.key === 'useFreeleechWedges' && field.type === 'boolean' && field.default === false));
 const wedgeThresholdField = plugin.settingsFields.find((field) => field.key === 'freeleechWedgeTorrentSizeThreshold');
 ok('offers a numeric wedge size threshold, defaulting to zero', wedgeThresholdField?.type === 'number' && wedgeThresholdField.default === 0);
@@ -269,6 +270,7 @@ console.log('reading a row');
   ok('reads the swarm counts', r.seeders === 42 && r.leechers === 3);
   ok('reads the language', r.language === 'ENG');
   ok('reads the author out of the id-keyed map', r.author === 'Andy Weir');
+  ok('reads the narrator out of the id-keyed map', JSON.stringify(r.narrators) === '["Ray Porter"]', r.narrators);
   ok('reads the file count', r.fileCount === 1);
   // The tracker writes its own timezone with no offset stated.
   ok('reads the added date as an instant', r.publishedAt === '2024-01-31T07:14:22.000Z', r.publishedAt);
@@ -295,6 +297,29 @@ for (const [name, patch] of [
   const host = makeHost(() => json({ data: [{ ...ROW, author_info: '{"1":"A","2":"B","3":"C","4":"D"}' }] }));
   const [r] = await search(host);
   ok('names at most three authors', r.author === 'A, B, C');
+}
+{
+  // The tracker's own example: a series pack naming one reader per book, eighteen in all.
+  const cast = Object.fromEntries(Array.from({ length: 18 }, (_, i) => [String(100 + i), `Reader ${i}`]));
+  const host = makeHost(() => json({ data: [{ ...ROW, narrator_info: JSON.stringify(cast) }] }));
+  const [r] = await search(host);
+  ok('keeps every narrator a pack names, in order', r.narrators?.length === 18 && r.narrators[0] === 'Reader 0' && r.narrators[17] === 'Reader 17', r.narrators);
+}
+{
+  const host = makeHost(() => json({ data: [{ ...ROW, narrator_info: '{"1":" Rob Inglis ","2":"","3":7,"4":"Rob Inglis"}' }] }));
+  const [r] = await search(host);
+  ok('trims narrator names and drops blanks, non-names and repeats', JSON.stringify(r.narrators) === '["Rob Inglis"]', r.narrators);
+}
+for (const [name, value] of [
+  ['absent', undefined],
+  ['empty', ''],
+  ['an empty list', '[]'],
+  ['null', 'null'],
+  ['not json', 'not json'],
+]) {
+  const host = makeHost(() => json({ data: [{ ...ROW, narrator_info: value }] }));
+  const [r] = await search(host);
+  ok(`states no narrators when the map is ${name}`, r !== undefined && !('narrators' in r), r);
 }
 
 console.log('isbn and snatched state');
