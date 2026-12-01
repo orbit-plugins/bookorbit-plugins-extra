@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "type": "zlibrary",
+  "version": "1.0.3",
+  "sourceUrl": "https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/e0ae1050baf723e21c3a4f83e65c31f2d5275e6c/indexers/zlibrary/index.mjs",
+  "sha256": "ea7b695308973cd4ef0165523ece56b29d2473c5752abc1c46422a96e9538ff1",
+  "signature": "vHVJ6HUYwD9xibhJPSVuRucHwZ95mY+kXVnQRoT/VoVnGr/wkirEN5skqJ+ITFuAohxEJPjzTkpytpL2wbpFCQ=="
+}

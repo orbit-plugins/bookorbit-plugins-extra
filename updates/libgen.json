@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "type": "libgen",
-  "version": "2.1.0",
-  "sourceUrl": "https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/1369eed3781ff4eac924f3a5f7a3538751332c57/indexers/libgen/index.mjs",
-  "sha256": "ae180de467b718ecd8641b6df75015a7ceed136a2e84666c4577f3d4f8d9464f",
-  "signature": "nDKzZ1yZ04kaTQO5IXTgGHY9udx/tCiQoen/xGINY7XqfGiaMiGFaK710inqU8irUDQFgDRFZQkAJkXJo/NFBg=="
+  "version": "2.3.0",
+  "sourceUrl": "https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/e0ae1050baf723e21c3a4f83e65c31f2d5275e6c/indexers/libgen/index.mjs",
+  "sha256": "bc31b64c93e9e8af81fd26020367ebeecf432e0590f670f53dad1c3e36087424",
+  "signature": "6rHKbnYUDFELE4YtVM5V9eN92PXp266mOyq0IJdBmanwZ3m0hSntY/CF+8z7T1uBpniHuE/OOguxCe1xhnGkAg=="
 }
