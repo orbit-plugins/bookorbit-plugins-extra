@@ -6,6 +6,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import plugin from './index.mjs';
@@ -49,8 +50,10 @@ const ok = (name, condition, extra) => {
 
 function makeHost(responder) {
   const reqs = [];
+  const warnings = [];
   return {
     reqs,
+    warnings,
     get calls() {
       return reqs.map((entry) => entry.url);
     },
@@ -58,7 +61,7 @@ function makeHost(responder) {
       reqs.push({ url, init });
       return responder(url, init);
     },
-    logger: { log: () => {}, warn: () => {} },
+    logger: { log: () => {}, warn: (message) => warnings.push(message) },
     // Mirrors server/src/modules/book-request/indexers/search-text.ts
     buildSearchText: (q) =>
       [q.title.replace(/[([{][^)\]}]*[)\]}]/g, ' ').replace(/\s+/g, ' ').trim() || q.title, q.author]
@@ -93,7 +96,7 @@ const query = {
 
 console.log('descriptor');
 ok('type slug', plugin.type === 'libgen');
-ok('plugin version', plugin.version === '2.2.0');
+ok('plugin version', plugin.version === '2.2.1');
 ok('signed update channel', /^https:\/\//.test(plugin.update?.manifestUrl ?? '') && /^[A-Za-z0-9_-]{43}$/.test(plugin.update?.ed25519PublicKey ?? ''));
 ok('no credential of any kind', plugin.requiresCredential === false && plugin.credentialKind === null);
 ok('resolveFile only', typeof plugin.resolveFile === 'function' && plugin.fetchTorrentFile === undefined);
@@ -386,6 +389,7 @@ const BUSY = '<div class="alert alert-danger" role="alert">Could not connect to 
   ok('resolves through the configured mirror', host.calls.length === 1 && host.calls[0] === `https://libgen.li/ads.php?md5=${release.guid}`, host.calls);
   ok('sends a same-origin referer, without which ads.php answers empty', host.reqs[0].init.headers.Referer === 'https://libgen.li/', host.reqs[0].init.headers);
   ok('returns the keyed get.php link', file.url === `https://libgen.li/get.php?md5=${release.guid}&key=NLCM2M037MNFS4LN`, file.url);
+  ok('the file identity is its stable MD5', file.contentId === release.guid, file.contentId);
   ok('never the libgen.download redirector', !host.calls.some((url) => url.includes('libgen.download')) && !file.url.includes('libgen.download'));
   ok('filename from the release', file.fileName === 'Dune A Novel.epub', file.fileName);
   ok('format and size carried', file.format === 'epub' && file.sizeBytes === 702000);
@@ -394,6 +398,64 @@ const BUSY = '<div class="alert alert-danger" role="alert">Could not connect to 
   const host = makeHost(() => res(ADS));
   const file = await plugin.resolveFile(release, cfg({ baseUrl: 'https://libgen.gl' }), host);
   ok('another configured mirror is the one asked', host.calls[0].startsWith('https://libgen.gl/ads.php') && file.url.startsWith('https://libgen.gl/get.php'), host.calls);
+  ok('another mirror keeps the same file identity', file.contentId === release.guid, file.contentId);
+}
+{
+  const host = makeHost(() => {
+    const response = res(ADS);
+    Object.defineProperty(response, 'url', { value: 'https://canonical.example/catalogue/ads.php' });
+    return response;
+  });
+  const file = await plugin.resolveFile(release, cfg(), host);
+  ok('relative links use the final URL of a redirected ads page', file.url === `https://canonical.example/catalogue/get.php?md5=${release.guid}&key=NLCM2M037MNFS4LN`, file.url);
+}
+{
+  const wrongMd5 = 'f'.repeat(32);
+  const host = makeHost(() => res(`
+    <a href="get.php?md5=${wrongMd5}&key=wrong"><h2>GET</h2></a>
+    <a href="get.php?md5=${release.guid}&key=%20">Blank key</a>
+    <a href="get.php?md5=${release.guid}&key=ambiguous&md5=${wrongMd5}">Duplicate MD5</a>
+    <a href="http://[invalid/get.php?md5=${release.guid}&key=invalid">Invalid URL</a>
+    <a title="Download > file" href="get.php?key=right&amp;md5=${release.guid.toUpperCase()}">Download</a>
+  `));
+  const file = await plugin.resolveFile(release, cfg(), host);
+  ok('only a valid keyed link for the requested MD5 wins', new URL(file.url).searchParams.get('key') === 'right', file.url);
+}
+{
+  const host = makeHost((url) => (url.startsWith('https://libgen.li/') ? res('<a href="get.php?md5=other&key=wrong">GET</a>') : res(ADS)));
+  const file = await plugin.resolveFile(release, cfg(), host);
+  ok('a page with only unrelated links falls through to the next mirror', host.calls.length === 2 && file.url.startsWith('https://libgen.gl/get.php'), host.calls);
+}
+{
+  const firstAttempt = new AbortController();
+  const timeout = mock.method(AbortSignal, 'timeout');
+  timeout.mock.mockImplementationOnce(() => firstAttempt.signal);
+  let finishStalledFetch;
+  let cancelledBody = false;
+  const host = makeHost((url) => {
+    if (!url.startsWith('https://libgen.li/')) return res(ADS);
+    queueMicrotask(() => firstAttempt.abort(new DOMException('mirror timeout', 'TimeoutError')));
+    return new Promise((resolve) => { finishStalledFetch = resolve; });
+  });
+  try {
+    const file = await plugin.resolveFile(release, cfg(), host);
+    ok('a stalled legacy host fetch leaves time to use the next mirror', host.calls.length === 2 && file.url.startsWith('https://libgen.gl/get.php'), host.calls);
+    ok('the timed-out request gets its own aborted signal', host.reqs[0].init.signal.aborted && !host.reqs[1].init.signal.aborted);
+    finishStalledFetch(new Response(new ReadableStream({ cancel() { cancelledBody = true; } })));
+    await new Promise(setImmediate);
+    ok('a late response from a legacy host is cancelled', cancelledBody);
+  } finally {
+    timeout.mock.restore();
+  }
+}
+{
+  const controller = new AbortController();
+  const host = makeHost(() => {
+    queueMicrotask(() => controller.abort(new DOMException('grab deadline', 'TimeoutError')));
+    return new Promise(() => {});
+  });
+  const err = await plugin.resolveFile(release, cfg(), host, controller.signal).catch((e) => e);
+  ok('a caller deadline reports a timeout and stops the mirror loop', err.failure === 'timeout' && host.calls.length === 1, [err.message, host.calls]);
 }
 {
   const host = makeHost((url) => (url.startsWith('https://libgen.li/') ? res(BUSY) : res(ADS)));
@@ -415,6 +477,17 @@ const BUSY = '<div class="alert alert-danger" role="alert">Could not connect to 
   const err = await plugin.resolveFile(release, cfg(), host).catch((e) => e);
   ok('every mirror busy says the site is overloaded', err.failure === 'unreachable' && /overloaded/.test(err.message), err.message);
   ok('and tried each default mirror once', host.calls.length === 5, host.calls);
+}
+{
+  const refusal = 'private gateway response text';
+  const host = makeHost((url) => {
+    if (url.startsWith('https://libgen.li/')) return res(BUSY, { status: 500 });
+    if (url.startsWith('https://libgen.gl/')) return res(refusal, { status: 502 });
+    return res('<html>File missing</html>');
+  });
+  const err = await plugin.resolveFile(release, cfg(), host).catch((e) => e);
+  ok('mixed failures report each reason without claiming a shared outage', err.failure === 'unreachable' && /libgen\.li: its database is out of connections; libgen\.gl: HTTP 502; libgen\.bz: no download link/.test(err.message) && !/overloaded/.test(err.message), err.message);
+  ok('download refusal bodies stay out of errors and logs', ![err.message, ...host.warnings].some((message) => /private gateway response text|max_user_connections/.test(message)));
 }
 {
   const host = makeHost(() => res('<html>nothing here</html>'));

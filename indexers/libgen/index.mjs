@@ -25,6 +25,10 @@ const SEARCH_PATH = '/index.php';
 const ADS_PATH = '/ads.php';
 /** One intermediate page, which exists only to carry a single link out of it. */
 const MAX_PAGE_BYTES = 1024 * 1024;
+// BookOrbit gives the entire resolve call 20 seconds. Leave room for the result to reach the host.
+const RESOLVE_BUDGET_MS = 18_000;
+const MIN_MIRROR_TIMEOUT_MS = 1_000;
+const MAX_MIRROR_TIMEOUT_MS = 5_000;
 /** Tried after the configured mirror. All of them answered `/ads.php` on 2026-11-25. */
 const DEFAULT_DOWNLOAD_MIRRORS = 'https://libgen.li,https://libgen.gl,https://libgen.bz,https://libgen.la,https://libgen.vg';
 /**
@@ -204,7 +208,7 @@ const ISO_639_2_TO_1 = {
 
 export default {
   apiVersion: 1,
-  version: '2.2.0',
+  version: '2.2.1',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/main/updates/libgen.json',
     ed25519PublicKey: 'W2ER7l0MxMLSxNvfpF5uNg421kAuGxlwlkyFUcpzHrk',
@@ -322,81 +326,118 @@ export default {
    * Resolved for the one release an approver picked rather than during the search, because it costs
    * a request per mirror tried and the key it comes back with is short lived.
    */
-  async resolveFile(release, config, host) {
+  async resolveFile(release, config, host, signal) {
     const md5 = md5Of(release);
     if (!md5) throw host.fail('error', 'that release carries no md5, so there is nothing to look up');
     if (!(release.format ?? '').trim()) {
       throw host.fail('error', `"${release.title}" states no format, so there is no way to name the file it would be saved as`);
     }
 
+    const mirrors = downloadMirrors(config);
+    const deadline = performance.now() + RESOLVE_BUDGET_MS;
     const tried = [];
-    let busy = false;
-    for (const mirror of downloadMirrors(config)) {
-      const adsUrl = new URL(`${mirror}${ADS_PATH}`);
+    for (const [index, mirror] of mirrors.entries()) {
+      const remaining = Math.floor(deadline - performance.now());
+      if (signal?.aborted || remaining <= 0) break;
+      const timeout = Math.max(MIN_MIRROR_TIMEOUT_MS, Math.floor(remaining / (mirrors.length - index)));
+      const attemptTimeout = AbortSignal.timeout(Math.min(remaining, timeout, MAX_MIRROR_TIMEOUT_MS));
+      const attemptSignal = signal ? AbortSignal.any([signal, attemptTimeout]) : attemptTimeout;
+      const adsUrl = new URL(mirror);
+      adsUrl.pathname = `${mirror.pathname.replace(/\/+$/, '')}${ADS_PATH}`;
+      adsUrl.search = '';
+      adsUrl.hash = '';
       adsUrl.searchParams.set('md5', md5);
-      let html;
+
+      let reason;
       try {
-        html = await readPage(host, adsUrl.href, MAX_PAGE_BYTES, config, { Referer: `${mirror}/` });
+        const { response, html } = await untilAborted(() => readAdsPage(host, adsUrl, attemptSignal), attemptSignal);
+        const href = response.ok ? firstGetLink(html, response.url || adsUrl.href, md5) : null;
+        if (href) {
+          host.logger.log(`[libgen.resolve] [end] indexerId=${config.id} md5=${md5} host=${mirror.host} - download link resolved`);
+          return toFile(href, release, md5);
+        }
+        reason = adsFailure(response, html);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (DATABASE_BUSY.test(message)) busy = true;
-        tried.push(`${hostOf(mirror)}: ${message}`);
-        host.logger.warn(`[libgen.resolve] [fail] indexerId=${config.id} md5=${md5} host=${hostOf(mirror)} error="${message}" - trying the next mirror`);
-        continue;
+        if (signal?.aborted) break;
+        reason = attemptTimeout.aborted || error?.name === 'TimeoutError' ? 'timed out' : 'request failed';
       }
 
-      const href = firstGetLink(html);
-      if (href) {
-        host.logger.log(`[libgen.resolve] [end] indexerId=${config.id} md5=${md5} host=${hostOf(mirror)} - download link resolved`);
-        return toFile(new URL(href, adsUrl).href, release, host);
-      }
-      const reason = DATABASE_BUSY.test(html) ? 'its database is out of connections' : 'no download link on the page';
-      if (DATABASE_BUSY.test(html)) busy = true;
-      tried.push(`${hostOf(mirror)}: ${reason}`);
-      host.logger.warn(`[libgen.resolve] [fail] indexerId=${config.id} md5=${md5} host=${hostOf(mirror)} reason="${reason}" - trying the next mirror`);
+      tried.push({ host: mirror.host, reason });
+      host.logger.warn(`[libgen.resolve] [fail] indexerId=${config.id} md5=${md5} host=${mirror.host} reason="${reason}" - mirror gave no usable link`);
     }
 
-    if (busy) {
-      throw host.fail('unreachable', `Library Genesis is overloaded right now (its database refused the connection), try again in a few minutes. Tried ${tried.join('; ')}`);
+    const details = tried.length ? ` Tried ${tried.map(({ host, reason }) => `${host}: ${reason}`).join('; ')}` : '';
+    const allFailedWith = (reason) => tried.length > 0 && tried.length === mirrors.length && tried.every((attempt) => attempt.reason === reason);
+    if (signal?.aborted || tried.length < mirrors.length || allFailedWith('timed out')) {
+      throw host.fail('timeout', `download link resolution timed out.${details}`);
     }
-    throw host.fail('unreachable', `no mirror gave a download link for this file. Tried ${tried.join('; ')}`);
+    if (allFailedWith('its database is out of connections')) {
+      throw host.fail('unreachable', `Library Genesis is overloaded right now (its database refused the connection), try again in a few minutes.${details}`);
+    }
+    throw host.fail('unreachable', `no mirror gave a download link for this file.${details}`);
   },
 };
 
 /** The configured mirror first, then the download mirrors setting, each once. */
 function downloadMirrors(config) {
   const extra = typeof config.settings?.downloadMirrors === 'string' ? config.settings.downloadMirrors : DEFAULT_DOWNLOAD_MIRRORS;
-  const mirrors = [baseOf(config), ...splitList(extra).map((entry) => entry.replace(/\/+$/, ''))];
+  const mirrors = [];
   const seen = new Set();
-  return mirrors.filter((mirror) => {
-    let key;
-    try {
-      const url = new URL(mirror);
-      if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
-      key = url.origin.toLowerCase();
-    } catch {
-      return false;
-    }
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  for (const entry of [config.baseUrl, ...splitList(extra)]) {
+    const url = URL.parse(entry);
+    if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || seen.has(url.origin)) continue;
+    seen.add(url.origin);
+    mirrors.push(url);
+  }
+  return mirrors;
 }
 
-/**
- * The intermediate page writes the link several ways depending on which of its templates answered,
- * so the narrowest pattern is tried first and the loosest last.
- */
-const GET_LINK_PATTERNS = [
-  /<a\s+href=["']([^"']*get\.php\?md5=[^"']+&(?:amp;)?key=[^"']+)["'][^>]*>\s*<h2[^>]*>\s*GET\s*<\/h2>/i,
-  /<a[^>]+href=["']([^"']*get\.php\?md5=[^"']+&(?:amp;)?key=[^"']+)["']/i,
-  /href=["']([^"']*get\.php\?[^"']*md5=[^"']*&(?:amp;)?[^"']*key=[^"']+)["']/i,
-];
+async function readAdsPage(host, url, signal) {
+  const response = await fetchPage(host, url.href, { Referer: `${url.origin}/` }, signal);
+  const html = await readBoundedText(response, response.ok ? MAX_PAGE_BYTES : MAX_REFUSAL_BYTES, signal);
+  return { response, html };
+}
 
-function firstGetLink(html) {
-  for (const pattern of GET_LINK_PATTERNS) {
-    const match = pattern.exec(html);
-    if (match?.[1]) return decodeEntities(match[1]);
+function adsFailure(response, html) {
+  if (DATABASE_BUSY.test(html)) return 'its database is out of connections';
+  if (response.status === 429) return 'rate limited';
+  if (!response.ok) return `HTTP ${response.status}`;
+  return html ? 'no download link on the page' : 'empty page';
+}
+
+// Older hosts ignore the request's signal, so stop waiting locally as well.
+async function untilAborted(start, signal) {
+  signal.throwIfAborted();
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([start(), aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+function firstGetLink(html, pageUrl, md5) {
+  const anchors = /<a(?=\s)/gi;
+  const attribute = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+  let anchor;
+  while ((anchor = anchors.exec(html)) !== null) {
+    const end = tagEnd(html, anchor.index);
+    if (end === -1) break;
+    const tag = html.slice(anchors.lastIndex, end);
+    anchors.lastIndex = end + 1;
+    for (const [, name, doubleQuoted, singleQuoted, unquoted] of tag.matchAll(attribute)) {
+      if (name.toLowerCase() !== 'href') continue;
+      const href = URL.parse(decodeEntities(doubleQuoted ?? singleQuoted ?? unquoted ?? ''), pageUrl);
+      if (!href || (href.protocol !== 'https:' && href.protocol !== 'http:') || href.username || href.password || !/\/get\.php$/i.test(href.pathname)) break;
+      const [hash, ...duplicateHashes] = href.searchParams.getAll('md5');
+      const [key, ...duplicateKeys] = href.searchParams.getAll('key');
+      if (hash?.toLowerCase() === md5 && key?.trim() && !duplicateHashes.length && !duplicateKeys.length) return href.href;
+      break;
+    }
   }
   return null;
 }
@@ -405,11 +446,11 @@ function firstGetLink(html) {
  * The name the file lands under. Built from the release because the download URL identifies the
  * file by md5 and the real name only appears after the download client follows its redirect.
  */
-function toFile(url, release, host) {
-  const format = (release.format ?? '').toLowerCase();
-  if (!format) throw host.fail('error', `"${release.title}" states no format, so there is no way to name the file it would be saved as`);
+function toFile(url, release, md5) {
+  const format = release.format.trim().toLowerCase();
   return {
     url,
+    contentId: md5,
     fileName: `${sanitizeName(release.title)}.${format}`,
     sizeBytes: release.sizeBytes ?? null,
     format,
@@ -631,13 +672,17 @@ function md5Of(release) {
   return /^[a-f0-9]{32}$/.test(guid) ? guid : null;
 }
 
-/** A fetch and a bounded read, with the failures a public mirror actually has. */
-async function readPage(host, url, limit, config, extraHeaders = {}) {
-  const response = await host.fetch(url, {
+function fetchPage(host, url, extraHeaders = {}, signal) {
+  return host.fetch(url, {
     method: 'GET',
     headers: { 'User-Agent': USER_AGENT, Accept: HTML_ACCEPT, 'Accept-Language': ACCEPT_LANGUAGE, ...extraHeaders },
+    ...(signal ? { signal } : {}),
   });
+}
 
+/** A fetch and a bounded read, with the failures a public mirror actually has. */
+async function readPage(host, url, limit, config) {
+  const response = await fetchPage(host, url);
   if (response.status === 429) throw host.fail('throttled', 'the mirror is rate limiting us');
   if (!response.ok) throw host.fail('error', `the mirror answered ${response.status}${await readRefusal(response)}`);
 
@@ -652,20 +697,26 @@ async function readPage(host, url, limit, config, extraHeaders = {}) {
  * something sensible. A result page is the largest thing here and it is still markup, so a body
  * that runs past the ceiling is a stream that will not end and not a page worth having.
  */
-async function readBoundedText(response, limit) {
+async function readBoundedText(response, limit, signal) {
   if (!response.body) return '';
   const reader = response.body.getReader();
+  const cancel = () => reader.cancel().catch(() => undefined);
+  signal?.addEventListener('abort', cancel, { once: true });
   const chunks = [];
   let size = 0;
   try {
+    signal?.throwIfAborted();
     while (size < limit) {
       const { done, value } = await reader.read();
       if (done) break;
-      chunks.push(value);
-      size += value.byteLength;
+      const chunk = value.subarray(0, limit - size);
+      chunks.push(chunk);
+      size += chunk.byteLength;
     }
+    signal?.throwIfAborted();
   } finally {
-    await reader.cancel().catch(() => undefined);
+    signal?.removeEventListener('abort', cancel);
+    await cancel();
   }
 
   const merged = new Uint8Array(size);
