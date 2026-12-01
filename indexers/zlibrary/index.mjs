@@ -30,35 +30,21 @@
  * sanitising it is not trusted to apply itself.
  *
  * Talks to the JSON API the site's own apps use (`/eapi`) rather than scraping pages: the pages sit
- * behind a browser check and the API does not. Searching needs no account; a download does, and is
- * counted against that account's daily allowance. The account is either an e-mail and password,
- * logged in once and the session kept in memory, or the session cookies themselves.
+ * behind a browser check and the API does not. Both searching and downloading require an account
+ * session, and downloading is counted against that account's daily allowance. The account is either
+ * an e-mail and password, logged in once and the session kept in memory, or the session cookies
+ * themselves.
  *
- * The site moves between domains. The main domains answer scripts with a cookie wall, which this
- * does not try to get past: it uses the mirrors that serve the API openly, fails over between them,
- * and learns new ones from the site's own domain list. Only the operator's HTTPS base URL
- * receives account requests.
+ * The operator's trusted HTTPS base URL must serve the API directly. Some domains answer scripts
+ * with a cookie wall, so redirects are disabled for every request.
  */
 
 const SEARCH_PATH = '/eapi/book/search';
 const PROFILE_PATH = '/eapi/user/profile';
 const LOGIN_PATH = '/eapi/user/login';
-const DOMAINS_PATH = '/eapi/info/domains';
 const filePath = (id, hash) => `/eapi/book/${id}/${hash}/file`;
 /** A book's own page on the mirror, with the edition details and description an approver checks it by. */
 const bookPagePath = (id, hash) => `/book/${id}/${hash}`;
-
-/**
- * Mirrors that served the API to a plain client when checked on 2026-11-10. Only a starting point:
- * the settings field overrides it, and `/eapi/info/domains` extends it at runtime.
- */
-const KNOWN_MIRRORS = ['https://z-lib.by', 'https://z-library.website', 'https://z-lib.gd', 'https://z-lib.gl', 'https://zlib.bz', 'https://z-library.qa'];
-
-/**
- * The self-imposed ceiling on one search, against the 20 seconds the host allows an indexer. Failing
- * over spends it, and being cut off by the host loses the answer a later mirror might have given.
- */
-const SEARCH_BUDGET_MS = 15_000;
 
 /** The API answers 200 rows in about a second, so one page of what a request wants is enough. */
 const MAX_PAGE_SIZE = 100;
@@ -66,9 +52,11 @@ const MAX_PAGE_SIZE = 100;
 const ISBN_PASS_SHARE = 0.5;
 
 const MAX_REFUSAL_CHARS = 200;
+const NO_API_RESPONSE = 'the configured base URL did not answer the account request. Set a trusted HTTPS base URL that serves the Z-Library API.';
 
 /** How long a refused password is left alone, so a typo cannot hammer the login into a lockout. */
 const LOGIN_COOLDOWN_MS = 15 * 60 * 1000;
+const LOGIN_REFUSED = 'the site refused the login. Check the e-mail and password.';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36';
@@ -138,16 +126,12 @@ const ISO_639_2_TO_1 = {
   ukr: 'uk', wel: 'cy', cym: 'cy',
 };
 
-/** The mirror that last answered, per indexer, so the next call does not start with a dead one. */
-const workingOrigin = new Map();
-/** Origins a mirror listed, per indexer, so one indexer's mirror cannot steer another's searches. */
-const discovered = new Map();
-/** The session a password login produced, per indexer. In memory only, so the password stays the one stored secret. */
+/** The password login state, per indexer. The session is held in memory. */
 const logins = new Map();
 
 export default {
   apiVersion: 1,
-  version: '1.0.1',
+  version: '1.0.3',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/main/updates/zlibrary.json',
     ed25519PublicKey: 'W2ER7l0MxMLSxNvfpF5uNg421kAuGxlwlkyFUcpzHrk',
@@ -160,7 +144,7 @@ export default {
   supportsIsbnSearch: true,
   usesCategories: false,
   seedsBack: false,
-  baseUrlHint: 'Enter the HTTPS address trusted with the account. Login, profile and download requests go only to this origin.',
+  baseUrlHint: 'Enter a trusted HTTPS address that serves the Z-Library API. Account requests go only to this origin.',
   settingsFields: [
     {
       key: 'ebookFormats',
@@ -177,14 +161,6 @@ export default {
       type: 'string',
       label: 'Z-Library e-mail',
       hint: 'Log in with this account, its password in the Session ID field. Leave empty to enter remix_userid:remix_userkey there instead.',
-    },
-    {
-      key: 'mirrors',
-      type: 'string',
-      label: 'Fallback mirrors',
-      hint: 'Used for anonymous requests only. Domains the site lists are tried after these.',
-      default: KNOWN_MIRRORS.join(','),
-      format: 'list',
     },
   ],
 
@@ -209,7 +185,10 @@ export default {
     for (const pass of passes) {
       if (releases.length >= query.limit || signal?.aborted) break;
       try {
-        const { payload, origin } = await apiCall(config, host, SEARCH_PATH, { method: 'POST', body: searchBody(pass.text, query, formats) }, signal, started);
+        const { payload, origin } = await accountCall(config, host, SEARCH_PATH, signal, {
+          method: 'POST',
+          body: searchBody(pass.text, query, formats),
+        });
         for (const book of payload.books ?? []) {
           const release = toRelease(book, formats, origin);
           if (!release || seen.has(release.guid)) continue;
@@ -218,6 +197,10 @@ export default {
           if (releases.length >= pass.cap) break;
         }
       } catch (error) {
+        if (error?.failure === 'unauthorized' || error?.failure === 'throttled') {
+          failure = error;
+          break;
+        }
         failure ??= error;
       }
     }
@@ -235,10 +218,8 @@ export default {
       const formats = configuredFormats(config);
       if (formats.length === 0) throw host.fail('unsupportedMedium', 'no ebook formats are configured for this indexer');
       const { payload } = await accountCall(config, host, PROFILE_PATH);
-      // Main domains answer the profile endpoint while gating `/eapi/book/search` behind a
-      // redirect wall, so a test that only checks the profile passes against a mirror that
-      // cannot search.
-      await apiCall(config, host, SEARCH_PATH, { method: 'POST', body: searchBody('dune', { limit: 1 }, formats) });
+      // Some domains answer the profile endpoint while placing search behind a redirect wall.
+      await accountCall(config, host, SEARCH_PATH, undefined, { method: 'POST', body: searchBody('dune', { limit: 1 }, formats) });
       const user = payload.user ?? {};
       const limit = toNumber(user.downloads_limit);
       const today = toNumber(user.downloads_today);
@@ -286,30 +267,10 @@ export default {
     };
   },
 
-  /** Called every six hours. There is no session to keep alive, but the domain list goes stale. */
-  async keepalive(config, host) {
-    await refreshDomains(config, host);
-  },
-
-  /**
-   * Called when an operator changes the credential, the address or the settings. Clears the cached
-   * login session, working mirror and discovered domain list for that indexer.
-   */
   forget(indexerId) {
-    workingOrigin.delete(indexerId);
-    discovered.delete(indexerId);
     logins.delete(indexerId);
   },
 };
-
-function searchOrigins(config) {
-  return uniqueOrigins([
-    workingOrigin.get(config.id),
-    config.baseUrl,
-    ...splitList(typeof config.settings?.mirrors === 'string' ? config.settings.mirrors : KNOWN_MIRRORS.join(',')),
-    ...(discovered.get(config.id) ?? []),
-  ]);
-}
 
 function accountOrigin(config, host) {
   const url = URL.parse(config.baseUrl);
@@ -319,74 +280,35 @@ function accountOrigin(config, host) {
   return url.origin;
 }
 
-function uniqueOrigins(values) {
-  const origins = [];
-  for (const value of values) {
-    const origin = originOf(value);
-    if (origin && !origins.includes(origin)) origins.push(origin);
-  }
-  return origins;
-}
-
-/**
- * One API call, failed over across mirrors. A mirror is skipped when it cannot be reached or answers
- * with anything but the API: a redirect, a server error, or a page instead of JSON. Those are what a
- * dead, seized or walled domain looks like.
- *
- * An answer the API itself gives is final whichever mirror gave it. A rejected session or a spent
- * daily allowance belongs to the account, and would be the same on every other mirror.
- */
-async function apiCall(config, host, path, { method, body, session, withAccount = Boolean(session) }, signal, started = Date.now()) {
-  const skipped = [];
-  const origins = withAccount ? [accountOrigin(config, host)] : searchOrigins(config);
-  for (const origin of origins) {
-    if (signal?.aborted) break;
-    if (skipped.length > 0 && Date.now() - started > SEARCH_BUDGET_MS) break;
-
-    let response;
-    let text;
-    try {
-      response = await host.fetch(`${origin}${path}`, {
-        method,
-        // Manual, because the main domains answer with a redirect into a cookie wall and that is a
-        // reason to move on, not something to follow.
-        redirect: 'manual',
-        headers: {
-          'User-Agent': USER_AGENT,
-          Accept: 'application/json',
-          ...(body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
-          ...(session ? { Cookie: session } : {}),
-        },
-        ...(body !== undefined ? { body } : {}),
-      });
-      if (response.status === 429) throw host.fail('throttled', 'the site is rate limiting requests');
-      text = await response.text();
-    } catch (error) {
-      const failure = transportFailure(error);
-      if (failure !== 'unreachable' && failure !== 'timeout') throw error;
-      skipped.push(`${hostOf(origin)} ${failure}`);
-      continue;
-    }
-
-    const payload = response.status >= 300 && response.status < 400 ? null : parseJson(text);
-    if (!payload) {
-      skipped.push(`${hostOf(origin)} answered ${response.status} without the API`);
-      continue;
-    }
-
-    if (payload.success) {
-      if (!withAccount) rememberOrigin(config, host, origin);
-      return { payload, origin };
-    }
-    throw refusal(host, response.status, payload);
+async function apiCall(host, origin, path, { method, body, session, cookieMode = false }, signal) {
+  if (signal?.aborted) throw cancelled(host);
+  let response;
+  let text;
+  try {
+    response = await host.fetch(`${origin}${path}`, {
+      method,
+      redirect: 'manual',
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+        ...(session ? { Cookie: session } : {}),
+      },
+      ...(body !== undefined ? { body } : {}),
+    });
+    if (response.status === 429) throw host.fail('throttled', 'the site is rate limiting requests');
+    text = await response.text();
+  } catch (error) {
+    if (signal?.aborted) throw cancelled(host);
+    const failure = transportFailure(error);
+    if (failure !== 'unreachable' && failure !== 'timeout') throw error;
+    throw host.fail('unreachable', NO_API_RESPONSE);
   }
 
-  if (signal?.aborted) throw host.fail('timeout', 'the request was cancelled or timed out');
-  if (withAccount) throw host.fail('unreachable', 'the configured base URL did not answer the account request');
-  throw host.fail(
-    'unreachable',
-    `no Z-Library mirror answered (${skipped.join('; ') || 'none tried'}). Add a working mirror under Fallback mirrors.`,
-  );
+  const payload = response.status >= 300 && response.status < 400 ? null : parseJson(text);
+  if (!payload) throw host.fail('unreachable', NO_API_RESPONSE);
+  if (!payload.success) throw refusal(host, response.status, payload, cookieMode);
+  return { payload, origin };
 }
 
 function transportFailure(error) {
@@ -399,31 +321,12 @@ function transportFailure(error) {
   return code;
 }
 
-function rememberOrigin(config, host, origin) {
-  if (workingOrigin.get(config.id) === origin) return;
-  workingOrigin.set(config.id, origin);
-  host.logger.log(`[zlibrary.mirror] [end] indexerId=${config.id} host=${hostOf(origin)} - using this mirror`);
-}
-
-/**
- * The domains the site lists for its own apps. Most of them are the walled main domains, which the
- * failover rejects in a single fast round trip; the rest are new mirrors nobody had to add by hand.
- */
-async function refreshDomains(config, host) {
-  const { payload } = await apiCall(config, host, DOMAINS_PATH, { method: 'GET' });
-  const origins = (payload.domains ?? [])
-    .filter((entry) => entry && typeof entry.domain === 'string' && entry.isRedirector !== true && entry.contentAvailable !== false)
-    .map((entry) => originOf(entry.domain))
-    .filter(Boolean);
-  discovered.set(config.id, origins);
-  host.logger.log(`[zlibrary.mirror] [end] indexerId=${config.id} listed=${origins.length} - domain list refreshed`);
-}
-
 /** The API says why in `error`, with a 200 or a 400 status that carries no meaning of its own. */
-function refusal(host, status, payload) {
+function refusal(host, status, payload, cookieMode) {
   const message = typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim().slice(0, MAX_REFUSAL_CHARS) : `the site answered ${status}`;
-  if (status === 401 || status === 403 || /log ?in|auth|credential|password|session|user ?key/i.test(message)) {
-    return host.fail('unauthorized', 'the site rejected the session');
+  if (status === 401 || status === 403 || /log ?in|auth|credential|password|session|user ?key|access denied/i.test(message)) {
+    const hint = cookieMode ? ' Check remix_userid and remix_userkey.' : '';
+    return host.fail('unauthorized', `the site rejected the session.${hint}`);
   }
   if (/limit|too many|quota/i.test(message)) return host.fail('throttled', 'the site reported a request or download limit');
   return host.fail('error', `the site refused the request (HTTP ${status})`);
@@ -491,54 +394,90 @@ function bookOf(release) {
   return match ? { id: match[1], hash: match[2] } : null;
 }
 
-/**
- * An authenticated GET. With a password, a session the site rejects is replaced by one fresh login
- * and the call retried once; a second rejection is the password's, not the session's.
- */
-async function accountCall(config, host, path, signal) {
+async function accountCall(config, host, path, signal, { method = 'GET', body } = {}) {
   const email = emailOf(config);
   if (!email) {
     const session = cookieSession(config, host);
-    try {
-      return await apiCall(config, host, path, { method: 'GET', session }, signal);
-    } catch (error) {
-      if (error?.failure === 'unauthorized') throw host.fail('unauthorized', `${error.message}. Check remix_userid and remix_userkey.`);
-      throw error;
-    }
+    return apiCall(host, accountOrigin(config, host), path, { method, body, session, cookieMode: true }, signal);
   }
 
   const origin = accountOrigin(config, host);
-  const cached = logins.get(config.id);
-  const fresh = cached?.origin === origin && cached.email === email && cached.password === config.credential && cached.session;
-  const session = fresh ? cached.session : await login(config, host, email, signal);
+  const state = loginState(config, host, origin, email);
+  const cached = state.session;
+  const session = cached ?? await loginSession(state, host, signal);
   try {
-    return await apiCall(config, host, path, { method: 'GET', session }, signal);
+    return await apiCall(host, origin, path, { method, body, session: session.cookie }, signal);
   } catch (error) {
-    if (error?.failure !== 'unauthorized' || !fresh) throw error;
-    host.logger.warn(`[zlibrary.login] [retry] indexerId=${config.id} - the site rejected the saved session, logging in again`);
-    return apiCall(config, host, path, { method: 'GET', session: await login(config, host, email, signal) }, signal);
+    if (error?.failure !== 'unauthorized' || !cached) throw error;
+    if (state.session === cached) {
+      state.session = null;
+      host.logger.warn(`[zlibrary.login] [retry] indexerId=${config.id} - the site rejected the saved session, logging in again`);
+    }
+    const replacement = await loginSession(state, host, signal);
+    return apiCall(host, origin, path, { method, body, session: replacement.cookie }, signal);
   }
 }
 
-async function login(config, host, email, signal) {
+function loginState(config, host, origin, email) {
   const password = config.credential ?? '';
   if (!password) throw host.fail('unauthorized', 'no password is configured. Enter the Z-Library password in the Session ID field.');
 
-  const origin = accountOrigin(config, host);
   const previous = logins.get(config.id);
-  if (previous?.origin === origin && previous.email === email && previous.password === password && Date.now() < previous.refusedUntil) {
-    throw host.fail('unauthorized', `${previous.refusal} Not retried until ${new Date(previous.refusedUntil).toISOString()}.`);
-  }
+  if (previous?.origin === origin && previous.email === email && previous.password === password) return previous;
+  const state = { id: config.id, origin, email, password, session: null, pending: null, refusedUntil: 0 };
+  logins.set(config.id, state);
+  return state;
+}
 
+async function loginSession(state, host, signal) {
+  while (!signal?.aborted) {
+    if (state.session) return state.session;
+    if (Date.now() < state.refusedUntil) {
+      throw host.fail('unauthorized', `${LOGIN_REFUSED} Not retried until ${new Date(state.refusedUntil).toISOString()}.`);
+    }
+
+    const pending = state.pending;
+    if (!pending) {
+      const promise = login(state, host, signal).finally(() => { state.pending = null; });
+      state.pending = { promise, signal };
+      return promise;
+    }
+    try {
+      return await waitForLogin(pending.promise, host, signal);
+    } catch (error) {
+      // The host binds fetch to the caller's deadline. A waiter with time left can try with its own host.
+      if (!pending.signal?.aborted || error?.failure !== 'timeout') throw error;
+    }
+  }
+  throw cancelled(host);
+}
+
+async function waitForLogin(promise, host, signal) {
+  if (!signal) return promise;
+  const { promise: aborted, reject } = Promise.withResolvers();
+  const abort = () => reject(cancelled(host));
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+function cancelled(host) {
+  return host.fail('timeout', 'the request was cancelled or timed out');
+}
+
+async function login(state, host, signal) {
+  const { id: indexerId, origin, email, password } = state;
   const body = new URLSearchParams({ email, password }).toString();
   let payload;
   try {
-    ({ payload } = await apiCall(config, host, LOGIN_PATH, { method: 'POST', body, withAccount: true }, signal));
+    ({ payload } = await apiCall(host, origin, LOGIN_PATH, { method: 'POST', body }, signal));
   } catch (error) {
     if (error?.failure !== 'unauthorized') throw error;
-    const refusal = 'the site refused the login. Check the e-mail and password.';
-    logins.set(config.id, { origin, email, password, session: null, refusedUntil: Date.now() + LOGIN_COOLDOWN_MS, refusal });
-    throw host.fail('unauthorized', refusal);
+    state.refusedUntil = Date.now() + LOGIN_COOLDOWN_MS;
+    throw host.fail('unauthorized', LOGIN_REFUSED);
   }
 
   const id = payload.user?.id;
@@ -546,9 +485,11 @@ async function login(config, host, email, signal) {
   if (!/^\d+$/.test(String(id ?? '')) || !/^[A-Za-z0-9]+$/.test(String(key ?? ''))) {
     throw host.fail('error', 'the site accepted the login but returned no session');
   }
-  const session = `remix_userid=${id}; remix_userkey=${key}`;
-  logins.set(config.id, { origin, email, password, session, refusedUntil: 0, refusal: '' });
-  host.logger.log(`[zlibrary.login] [end] indexerId=${config.id} - logged in`);
+  // The API can return the same cookie after login, so compare sessions by object identity.
+  const session = { cookie: `remix_userid=${id}; remix_userkey=${key}` };
+  state.session = session;
+  state.refusedUntil = 0;
+  host.logger.log(`[zlibrary.login] [end] indexerId=${indexerId} - logged in`);
   return session;
 }
 
@@ -603,25 +544,6 @@ function splitList(value) {
     .split(',')
     .map((entry) => entry.trim())
     .filter(Boolean);
-}
-
-/** An origin from a full URL or a bare domain, and only over HTTPS. */
-function originOf(value) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  try {
-    const url = new URL(/^[a-z]+:\/\//i.test(value.trim()) ? value.trim() : `https://${value.trim()}`);
-    return url.protocol === 'https:' ? url.origin : null;
-  } catch {
-    return null;
-  }
-}
-
-function hostOf(url) {
-  try {
-    return new URL(url).host;
-  } catch {
-    return url;
-  }
 }
 
 function toNumber(value) {

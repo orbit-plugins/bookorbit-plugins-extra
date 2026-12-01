@@ -57,11 +57,11 @@ back through the host. The dynamic seedbox toggle registers the address BookOrbi
 which is only correct when your download client shares it. Enable **Use freeleech wedges** to
 request a wedge when grabbing a torrent that is neither freeleech nor VIP. This is off by default.
 
-**zlibrary** searches the ebook API anonymously. Enter the trusted HTTPS base URL for the account.
-Only that origin receives the password, session cookies, profile requests and file lookups. Fallback
-mirrors and domains learned from `/eapi/info/domains` are used for anonymous requests. Resolving a
-file spends one daily download. The plugin accepts either a session cookie pair or an email address
-and password.
+**zlibrary** uses the account's session to search the ebook API. Set a trusted HTTPS base URL that
+serves the API directly. Only that origin receives the password, session cookies, profile requests,
+searches and file lookups. If an older setup relied on **Fallback mirrors** for search, set the base
+URL to an address that serves the API and is trusted with the account. The plugin accepts either a
+session cookie pair or an email address and password. Resolving a file spends one daily download.
 
 ## Verifying
 
