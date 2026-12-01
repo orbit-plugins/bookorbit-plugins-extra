@@ -135,11 +135,11 @@ const TEXT_COLUMNS = { ebook: ['t', 'a'] };
 /** The exact-edition pass matches the ISBN column and nothing else. */
 const ISBN_COLUMNS = ['i'];
 
-const DEFAULT_EBOOK_FORMATS = 'epub,mobi,azw,azw3,fb2,djvu';
+const FALLBACK_EBOOK_FORMATS = 'epub,mobi,azw,azw3,fb2,djvu';
 
 /** Only formats BookOrbit accepts for the medium; anything else would be filtered out later. */
 const ALLOWED_FORMATS = {
-  ebook: ['epub', 'mobi', 'azw', 'azw3', 'fb2', 'djvu'],
+  ebook: ['epub', 'mobi', 'azw', 'azw3', 'fb2', 'djvu', 'pdf'],
 };
 
 /** How the catalogue spells a language against what a request states. */
@@ -208,7 +208,7 @@ const ISO_639_2_TO_1 = {
 
 export default {
   apiVersion: 1,
-  version: '2.2.1',
+  version: '2.3.0',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/main/updates/libgen.json',
     ed25519PublicKey: 'W2ER7l0MxMLSxNvfpF5uNg421kAuGxlwlkyFUcpzHrk',
@@ -237,7 +237,7 @@ export default {
       type: 'string',
       label: 'Ebook formats',
       hint: 'Results in other formats are dropped because the site has no format filter.',
-      default: DEFAULT_EBOOK_FORMATS,
+      default: `${FALLBACK_EBOOK_FORMATS},pdf`,
       format: 'list',
       options: ALLOWED_FORMATS.ebook,
       minItems: 1,
@@ -643,7 +643,8 @@ function configuredFormats(config, mediaKind) {
   if (allowed.length === 0) return [];
   const raw = config.settings?.ebookFormats;
 
-  return splitList(typeof raw === 'string' && raw.trim() ? raw : DEFAULT_EBOOK_FORMATS)
+  // A plugin upgrade must preserve the searches of sources with no saved format list.
+  return splitList(typeof raw === 'string' && raw.trim() ? raw : FALLBACK_EBOOK_FORMATS)
     .map((format) => format.toLowerCase().replace(/^\./, ''))
     .filter((format, index, all) => allowed.includes(format) && all.indexOf(format) === index);
 }

@@ -96,7 +96,7 @@ const query = {
 
 console.log('descriptor');
 ok('type slug', plugin.type === 'libgen');
-ok('plugin version', plugin.version === '2.2.1');
+ok('plugin version', plugin.version === '2.3.0');
 ok('signed update channel', /^https:\/\//.test(plugin.update?.manifestUrl ?? '') && /^[A-Za-z0-9_-]{43}$/.test(plugin.update?.ed25519PublicKey ?? ''));
 ok('no credential of any kind', plugin.requiresCredential === false && plugin.credentialKind === null);
 ok('resolveFile only', typeof plugin.resolveFile === 'function' && plugin.fetchTorrentFile === undefined);
@@ -104,6 +104,9 @@ ok('no seeding', plugin.seedsBack === false);
 ok('declares exact ISBN search', plugin.supportsIsbnSearch === true);
 ok('media kinds', JSON.stringify(plugin.mediaKinds) === '["ebook"]');
 ok('offers no setting for the retired comic medium', !plugin.settingsFields.some((field) => field.key === 'comicFormats'));
+const ebookFormats = plugin.settingsFields.find((field) => field.key === 'ebookFormats');
+ok('PDF is preselected for new indexers', ebookFormats?.default.split(',').includes('pdf'));
+ok('PDF is an allowed ebook format', ebookFormats?.options.includes('pdf'));
 
 console.log('search against the live ebook page');
 {
@@ -130,7 +133,7 @@ console.log('search against the live ebook page');
   ok('seeders null not zero', first.seeders === null && first.leechers === null);
   ok('one file per release', first.primaryFileCount === 1);
   ok('links the file page on the configured mirror', /^https:\/\/libgen\.li\/file\.php\?id=\d+$/.test(first.infoUrl ?? ''), first.infoUrl);
-  ok('every row states a usable format', out.every((r) => ['epub', 'mobi', 'azw', 'azw3', 'fb2', 'djvu'].includes(r.format)));
+  ok('every row states a usable format', out.every((r) => ['epub', 'mobi', 'azw', 'azw3', 'fb2', 'djvu', 'pdf'].includes(r.format)));
   ok('every row carries an md5', out.every((r) => /^[a-f0-9]{32}$/.test(r.guid)));
   ok('no row has an empty title', out.every((r) => r.title.length > 0));
 
@@ -176,9 +179,24 @@ console.log('search options and failures');
   ok('a short page stops the paging', host.calls.length === 1, host.calls.length);
 }
 {
-  const host = makeHost(() => res(SEARCH_EBOOK));
-  const out = await plugin.search(query, cfg({ settings: { ebookFormats: 'mobi' } }), host);
-  ok('format setting narrows results', out.every((r) => r.format === 'mobi'));
+  const host = makeHost(paged({ 1: CROWDED_1, 2: CROWDED_2 }));
+  const roseMadder = { ...query, title: 'Rose Madder', author: 'Stephen King', language: 'en' };
+  const search = (settings) => plugin.search(roseMadder, cfg({ settings }), host);
+
+  const defaults = await search({ ebookFormats: ebookFormats.default });
+  ok('saved defaults return PDFs alongside EPUBs', defaults.some((r) => r.format === 'pdf') && defaults.some((r) => r.format === 'epub'));
+
+  const saved = await search({ ebookFormats: 'epub,mobi,azw,azw3,fb2,djvu' });
+  ok('an existing format list excludes PDFs', saved.length > 0 && saved.every((r) => r.format !== 'pdf'));
+
+  const legacy = await search(null);
+  ok('no saved format list keeps the previous results', legacy.map((r) => r.guid).join() === saved.map((r) => r.guid).join());
+
+  const mobi = await search({ ebookFormats: 'mobi' });
+  ok('explicit MOBI list excludes other formats', mobi.length > 0 && mobi.every((r) => r.format === 'mobi'));
+
+  const pdf = await search({ ebookFormats: 'pdf' });
+  ok('explicit PDF list excludes other formats', pdf.length > 0 && pdf.every((r) => r.format === 'pdf'));
 }
 {
   const host = makeHost(() => res(SEARCH_EBOOK));
@@ -393,6 +411,11 @@ const BUSY = '<div class="alert alert-danger" role="alert">Could not connect to 
   ok('never the libgen.download redirector', !host.calls.some((url) => url.includes('libgen.download')) && !file.url.includes('libgen.download'));
   ok('filename from the release', file.fileName === 'Dune A Novel.epub', file.fileName);
   ok('format and size carried', file.format === 'epub' && file.sizeBytes === 702000);
+}
+{
+  const host = makeHost(() => res(ADS));
+  const file = await plugin.resolveFile({ ...release, format: 'pdf' }, cfg(), host);
+  ok('PDF keeps its format and filename extension', file.format === 'pdf' && file.fileName === 'Dune A Novel.pdf', file);
 }
 {
   const host = makeHost(() => res(ADS));
