@@ -4,7 +4,7 @@
  * profile and file answers are written by hand, because a saved one would carry an account's
  * identifiers.
  *
- * The plugin remembers the working mirror per indexer id, so every block uses an id of its own.
+ * The plugin caches logins by indexer id, so each test uses its own id.
  *
  * Run with: node verify.mjs
  */
@@ -53,16 +53,12 @@ function makeHost(responder) {
         .replace(/\s+/g, ' ')
         .trim(),
     saveCredential: async () => undefined,
-    // The real host's IndexerSearchException carries the code as `failure`.
-    fail: (failure, message) => Object.assign(new Error(message), { failure }),
+    fail: (failure, message) => Object.assign(new Error(`Z-Library: ${message}`), { failure }),
   };
 }
 
 const res = (body, init = {}) => new Response(body, { status: init.status ?? 200, headers: init.headers ?? {} });
 const json = (value, init) => res(JSON.stringify(value), init);
-const unreachable = () => {
-  throw Object.assign(new Error('could not be resolved'), { failure: 'unreachable' });
-};
 const wall = () => res('<html><center>DiamWall</center></html>', { status: 307, headers: { location: 'https://z-library.sk/eapi/book/search' } });
 
 let nextId = 5000;
@@ -92,18 +88,19 @@ const BOOK = AWAKENED.books.find((book) => book.id === 129316134);
 const DUNE = ISBN_DUNE.books.find((book) => book.identifier.includes('9780441013593') && book.title === 'Dune');
 const PDF = { ...BOOK, id: 7, hash: 'abc123', extension: 'pdf' };
 const searchAnswer = (books) => json({ success: 1, books, exactBooksCount: books.length, pagination: { limit: 30, current: 1, next: false } });
-const domainsAnswer = (domains = []) => json({ success: 1, domains });
+const deniedSession = () => json({ success: 0, error: 'Access denied' }, { status: 400 });
 
 console.log('declaration');
 ok('targets the contract this build speaks', plugin.apiVersion === 1);
-ok('plugin version', plugin.version === '1.0.2');
+ok('plugin version', plugin.version === '1.0.3');
 ok('signed update channel', plugin.update?.manifestUrl.endsWith('/updates/zlibrary.json') && plugin.update.ed25519PublicKey.length === 43);
 ok('needs a session credential', plugin.requiresCredential === true && plugin.credentialKind === 'sessionId');
 ok('carries ebooks only', JSON.stringify(plugin.mediaKinds) === '["ebook"]');
 ok('serves the file itself', typeof plugin.resolveFile === 'function' && plugin.fetchTorrentFile === undefined);
 ok('seeds nothing and uses no categories', plugin.seedsBack === false && plugin.usesCategories === false);
 ok('requires the operator to choose the credential origin', plugin.defaultBaseUrl === undefined);
-ok('offers formats, an e-mail and mirrors', plugin.settingsFields.map((f) => f.key).join() === 'ebookFormats,email,mirrors');
+ok('offers formats and an e-mail', plugin.settingsFields.map((f) => f.key).join() === 'ebookFormats,email');
+ok('registers no scheduled domain refresh', plugin.keepalive === undefined);
 
 console.log('search requests');
 {
@@ -168,10 +165,22 @@ console.log('isbn pass');
   const found = await plugin.search(query({ isbn13: '9780441013593', limit: 4 }), cfg(), host);
   ok('holds the ISBN pass to half the limit', host.reqs.length === 2 && found.length === 4);
 }
-{
-  const host = makeHost(() => json({ success: 0, error: 'Access denied' }, { status: 400 }));
-  const threw = await plugin.search(query({ isbn13: '9780441013593', limit: 10 }), cfg(), host).catch((error) => error);
-  ok('stops after the ISBN pass when the session is rejected', threw?.failure === 'unauthorized' && host.reqs.length === 1, { failure: threw?.failure, calls: host.calls });
+for (const [failure, answer] of [['unauthorized', deniedSession], ['throttled', () => res('', { status: 429 })]]) {
+  const isbn = '9780441013593';
+  const request = query({ isbn13: isbn, limit: 10 });
+  const first = makeHost(answer);
+  const firstError = await plugin.search(request, cfg(), first).catch((error) => error);
+  ok(`stops after ${failure} on the ISBN pass`, firstError?.failure === failure && first.calls.length === 1);
+
+  const second = makeHost((_url, init) => form(init).get('message') === isbn
+    ? json({ success: 0, error: 'Unexpected response' }, { status: 400 })
+    : answer());
+  const secondError = await plugin.search(request, cfg(), second).catch((error) => error);
+  ok(`reports ${failure} on the title pass after a generic ISBN error`, secondError?.failure === failure && second.calls.length === 2);
+
+  const partial = makeHost((_url, init) => form(init).get('message') === isbn ? searchAnswer([DUNE]) : answer());
+  const found = await plugin.search(request, cfg(), partial).catch((error) => error);
+  ok(`keeps the ISBN result after ${failure} on the title pass`, found?.length === 1 && found[0].guid === `${DUNE.id}-${DUNE.hash}`);
 }
 
 console.log('release rows');
@@ -179,7 +188,7 @@ console.log('release rows');
   const host = makeHost(() => searchAnswer([BOOK, DUNE, PDF, { ...BOOK, id: 8, deleted: 1 }, { ...BOOK, id: 9, hash: '' }]));
   const [book, dune, ...rest] = await plugin.search(query(), cfg(), host);
   ok('identifies a release by book id and hash', book.guid === '129316134-a03568');
-  ok('links the book page on the mirror that answered', book.infoUrl === 'https://z-lib.gd/book/129316134/a03568', book.infoUrl);
+  ok('links the book page on the configured origin', book.infoUrl === 'https://z-lib.gd/book/129316134/a03568', book.infoUrl);
   ok('keeps the full title', book.title === 'Awakened (The Last Daughter Book 2)');
   ok('scores against the title without its series', book.bookTitle === 'Awakened');
   ok('states no bare title when there is nothing to strip', dune.bookTitle === undefined);
@@ -207,42 +216,7 @@ console.log('saved searches');
   ok('reads the ISBNs of a real ISBN answer', found.length > 0 && found.every((r) => r.isbn?.includes('9780441013593')));
 }
 
-console.log('mirror failover');
-{
-  const host = makeHost((url) => (url.startsWith('https://z-lib.gd/') ? unreachable() : domainsAnswer()));
-  const config = cfg();
-  await plugin.keepalive(config, host);
-  ok('anonymous calls move past an unreachable base URL', host.calls[1].startsWith('https://z-lib.by/'));
-  await plugin.keepalive(config, host);
-  ok('starts the next anonymous call at the mirror that answered', host.calls[2].startsWith('https://z-lib.by/'));
-}
-{
-  const host = makeHost((url) => (url.startsWith('https://z-library.sk/') ? wall() : domainsAnswer()));
-  await plugin.keepalive(cfg({ baseUrl: 'https://z-library.sk' }), host);
-  ok('treats a redirect as a wall and moves on', host.calls.length === 2 && host.calls[1].startsWith('https://z-lib.by/'));
-}
-{
-  const host = makeHost((url) =>
-    url.startsWith('https://z-lib.gd/') ? res('<title>Checking your browser ...</title>', { status: 503 }) : domainsAnswer(),
-  );
-  await plugin.keepalive(cfg(), host);
-  ok('treats a browser check page as a dead mirror', host.calls.length === 2);
-}
-{
-  const host = makeHost((url) => (url.startsWith('https://mine.example/') ? domainsAnswer() : unreachable()));
-  await plugin.keepalive(cfg({ settings: { mirrors: 'mine.example' } }), host);
-  ok('uses configured mirrors in place of the built-in list', host.calls.join() === 'https://z-lib.gd/eapi/info/domains,https://mine.example/eapi/info/domains');
-}
-{
-  const host = makeHost(unreachable);
-  let threw = null;
-  try {
-    await plugin.keepalive(cfg({ settings: { mirrors: 'a.example,b.example' } }), host);
-  } catch (error) {
-    threw = error;
-  }
-  ok('reports every mirror it tried when none answer', threw?.failure === 'unreachable' && /a\.example unreachable; b\.example unreachable/.test(threw.message), threw?.message);
-}
+console.log('account origin');
 {
   const host = makeHost(() => {
     throw Object.assign(new Error('boom'), { failure: 'error' });
@@ -253,7 +227,7 @@ console.log('mirror failover');
   } catch (error) {
     threw = error;
   }
-  ok('does not fail over on an error that is not about reaching the mirror', threw?.message === 'boom' && host.reqs.length === 1);
+  ok('preserves an unrelated host error', threw?.message === 'boom' && host.reqs.length === 1);
 }
 {
   const host = makeHost(() => res('', { status: 429 }));
@@ -271,13 +245,9 @@ for (const error of [
   new DOMException('Timed out', 'TimeoutError'),
   new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'ECONNREFUSED' }) }),
 ]) {
-  const config = cfg({ settings: { mirrors: 'fallback.example' } });
-  const host = makeHost((url) => {
-    if (url.startsWith(config.baseUrl)) throw error;
-    return domainsAnswer();
-  });
-  const okKeepalive = await plugin.keepalive(config, host).then(() => true, () => false);
-  ok(`anonymous keepalive retries a transport failure (${error.name})`, okKeepalive && host.calls.length === 2);
+  const host = makeHost(() => { throw error; });
+  const threw = await plugin.search(query(), cfg(), host).catch((failure) => failure);
+  ok(`reports transport failures at the base URL (${error.name})`, threw?.failure === 'unreachable' && host.calls.length === 1);
 }
 {
   const denied = Object.assign(new Error('Address policy refusal'), { name: 'PrivateAddressException' });
@@ -288,16 +258,18 @@ for (const error of [
 
 for (const email of ['', 'account@example.com']) {
   const config = cfg({ settings: { email, mirrors: 'fallback.example' } });
-  const host = makeHost((url) => (url.startsWith(config.baseUrl) ? wall() : domainsAnswer()));
-  await plugin.keepalive(config, host);
-  host.reqs.length = 0;
-  const searchErr = await plugin.search(query(), config, host).catch((error) => error);
-  ok(`search pins the ${email ? 'password' : 'session'} to the base URL after anonymous failover`,
-    searchErr?.failure === 'unreachable' && host.calls.length === 1 && host.calls[0].startsWith(config.baseUrl + '/'), host.calls);
-  host.reqs.length = 0;
-  const result = await plugin.test(config, host);
-  ok(`only the base URL receives the ${email ? 'password' : 'session'} during test after anonymous failover`,
-    !result.success && host.calls.length === 1 && host.calls[0].startsWith(config.baseUrl + '/'));
+  const host = makeHost(() => wall());
+  const error = await plugin.search(query(), config, host).catch((failure) => failure);
+  const path = email ? '/eapi/user/login' : '/eapi/book/search';
+  ok(`a redirect never sends the ${email ? 'password' : 'session'} to a saved fallback or another origin`,
+    error?.failure === 'unreachable' && host.calls.join() === config.baseUrl + path && host.reqs[0].init.redirect === 'manual', host.calls);
+}
+{
+  const config = cfg({ settings: { mirrors: 'fallback.example', ebookFormats: 'epub' } });
+  const host = makeHost(() => searchAnswer([BOOK, PDF]));
+  const found = await plugin.search(query(), config, host);
+  ok('saved fallback settings still allow search on the configured base URL',
+    host.calls.join() === config.baseUrl + '/eapi/book/search' && found.length === 1 && found[0].format === 'epub');
 }
 {
   const host = makeHost(() => wall());
@@ -310,44 +282,6 @@ for (const reason of ['Invalid credentials', 'Access denied', 'Daily limit', 'Un
   const result = await plugin.test(cfg(), host);
   ok(`omits remote text from ${reason} failures`,
     !result.success && !result.error.includes(marker) && host.logs.every((line) => !line.includes(marker)));
-}
-
-console.log('domain discovery');
-{
-  let first = true;
-  const host = makeHost((url) => {
-    if (first && url === 'https://z-lib.gd/eapi/info/domains') {
-      first = false;
-      return domainsAnswer([
-        { domain: 'new-mirror.example', contentAvailable: true, isRedirector: false },
-        { domain: 'redirector.example', contentAvailable: true, isRedirector: true },
-        { domain: 'empty.example', contentAvailable: false, isRedirector: false },
-      ]);
-    }
-    return url.startsWith('https://new-mirror.example/') ? domainsAnswer() : unreachable();
-  });
-  const config = cfg({ settings: { mirrors: 'dead.example' } });
-  await plugin.keepalive(config, host);
-  await plugin.keepalive(config, host);
-  ok('keepalive reads the site domain list', host.calls[0] === 'https://z-lib.gd/eapi/info/domains');
-  ok('a listed domain is tried after the configured ones', host.calls.slice(1).join() === 'https://z-lib.gd/eapi/info/domains,https://dead.example/eapi/info/domains,https://new-mirror.example/eapi/info/domains', host.calls);
-  ok('skips redirectors and domains without content', !host.calls.some((url) => /redirector|empty/.test(url)));
-
-  const before = host.reqs.length;
-  const other = await plugin.keepalive(cfg({ settings: { mirrors: 'dead.example' } }), host).catch((error) => error);
-  ok('keeps one indexer\'s listed domains away from another', other?.failure === 'unreachable' && !host.calls.slice(before).some((url) => url.includes('new-mirror')));
-
-  host.reqs.length = 0;
-  const searched = await plugin.search(query(), config, host).catch((error) => error);
-  ok('never sends a search session to a listed domain', searched?.failure === 'unreachable' && host.calls.length === 1 && !host.calls.some((url) => url.includes('new-mirror')), host.calls);
-
-  host.reqs.length = 0;
-  const tested = await plugin.test({ ...config, credential: '12345678:0123456789abcdef' }, host);
-  ok('never sends the session to a listed domain', !tested.success && host.calls.length > 0 && !host.calls.some((url) => url.includes('new-mirror')), host.calls);
-
-  host.reqs.length = 0;
-  await plugin.test({ ...config, credential: 'hunter2', settings: { mirrors: 'dead.example', email: 'me@example.com' } }, host);
-  ok('never sends the password to a listed domain', host.calls.length > 0 && !host.calls.some((url) => url.includes('new-mirror')), host.calls);
 }
 
 console.log('session');
@@ -366,9 +300,10 @@ console.log('session');
   ok('fails the test when the base URL walls search behind a redirect', result.success === false && /did not answer the account request/.test(result.error) && host.calls.every((u) => u.startsWith('https://z-lib.sk/')), { result, calls: host.calls });
 }
 {
-  const host = makeHost((url) => (url.endsWith('/eapi/user/profile') ? json({ success: 1, user: {} }) : json({ success: 0, error: 'Access denied' }, { status: 400 })));
+  const host = makeHost((url) => (url.endsWith('/eapi/user/profile') ? json({ success: 1, user: {} }) : deniedSession()));
   const result = await plugin.test(cfg(), host);
-  ok('reads Access denied on search as a rejected session', result.success === false && /rejected the session/.test(result.error), result);
+  ok('reports a rejected cookie session with one indexer name and a cookie hint',
+    result.success === false && result.error === 'Z-Library: the site rejected the session. Check remix_userid and remix_userkey.', result);
 }
 {
   const host = makeHost(() => json({ success: 1, user: {} }));
@@ -395,7 +330,7 @@ console.log('session');
 
 console.log('password login');
 const passwordCfg = (over = {}) => cfg({ credential: 'hunter2', settings: { email: 'me@example.com' }, ...over });
-const loginAnswer = () => json({ success: 1, user: { id: 777, email: 'me@example.com', remix_userkey: 'feedface0123' } });
+const loginAnswer = (key = 'feedface0123') => json({ success: 1, user: { id: 777, email: 'me@example.com', remix_userkey: key } });
 const profileAnswer = () => json({ success: 1, user: { downloads_today: 1, downloads_limit: 10 } });
 {
   const host = makeHost((url) => (url.endsWith('/eapi/user/login') ? loginAnswer() : profileAnswer()));
@@ -457,25 +392,111 @@ const profileAnswer = () => json({ success: 1, user: { downloads_today: 1, downl
   ok('a grab logs in with the password too', file.url === 'https://dl.example/x' && host.reqs[1].init.headers.Cookie === 'remix_userid=777; remix_userkey=feedface0123');
 }
 {
-  let searches = 0;
-  const host = makeHost((url) => {
-    if (url.endsWith('/eapi/user/login')) return loginAnswer();
-    if (url.endsWith('/eapi/user/profile')) return profileAnswer();
-    searches += 1;
-    // First search (inside test) passes; second search gets "Access denied" on the cached session; third passes after re-login.
-    return searches === 2 ? json({ success: 0, error: 'Access denied' }, { status: 400 }) : searchAnswer([BOOK]);
+  let logins = 0;
+  let expired = false;
+  const host = makeHost((url, init) => {
+    if (url.endsWith('/login')) return loginAnswer(++logins === 1 ? 'oldkey' : 'newkey');
+    if (url.endsWith('/profile')) return profileAnswer();
+    if (expired && init.headers.Cookie !== 'remix_userid=777; remix_userkey=newkey') return deniedSession();
+    return searchAnswer([BOOK]);
   });
   const config = passwordCfg();
   await plugin.test(config, host);
-  const found = await plugin.search(query(), config, host);
-  ok('re-logs in once when search returns Access denied on an expired session',
-    found.length === 1 && host.calls.filter((u) => u.endsWith('/eapi/user/login')).length === 2 && searches === 3, host.calls);
+  expired = true;
+  const found = await plugin.search(query(), config, host).catch((error) => error);
+  const cookies = host.reqs.filter(({ url }) => url.endsWith('/search')).map(({ init }) => init.headers.Cookie);
+  ok('re-logs in once and retries search with the replacement cookie',
+    found?.length === 1 && logins === 2 &&
+    cookies.join('|') === 'remix_userid=777; remix_userkey=oldkey|remix_userid=777; remix_userkey=oldkey|remix_userid=777; remix_userkey=newkey');
 }
 {
-  const host = makeHost((url) => (url.endsWith('/eapi/user/login') ? loginAnswer() : json({ success: 0, error: 'Access denied' }, { status: 400 })));
+  const host = makeHost((url) => (url.endsWith('/eapi/user/login') ? loginAnswer() : deniedSession()));
   const threw = await plugin.search(query(), passwordCfg(), host).catch((error) => error);
   ok('does not loop when search returns Access denied on a fresh session',
     threw?.failure === 'unauthorized' && host.calls.filter((u) => u.endsWith('/eapi/user/login')).length === 1, host.calls);
+}
+{
+  const loginResponse = Promise.withResolvers();
+  const host = makeHost((url) => {
+    if (url.endsWith('/login')) return loginResponse.promise.then(() => loginAnswer());
+    return url.endsWith('/profile') ? profileAnswer() : searchAnswer([BOOK]);
+  });
+  const config = passwordCfg();
+  const test = plugin.test(config, host);
+  const search = plugin.search(query(), config, host);
+  loginResponse.resolve();
+  const [tested, found] = await Promise.all([test, search]);
+  ok('an overlapping connection test and search share one initial login',
+    tested.success && found.length === 1 && host.calls.filter((url) => url.endsWith('/login')).length === 1, host.calls);
+}
+{
+  const delayedProfile = Promise.withResolvers();
+  let holdProfile = true;
+  let rejectSearch = false;
+  const host = makeHost((url) => {
+    if (url.endsWith('/login')) return loginAnswer();
+    if (url.endsWith('/profile')) {
+      if (!holdProfile) return profileAnswer();
+      holdProfile = false;
+      return delayedProfile.promise;
+    }
+    if (!rejectSearch) return searchAnswer([BOOK]);
+    rejectSearch = false;
+    return deniedSession();
+  });
+  const config = passwordCfg();
+  await plugin.search(query(), config, host);
+  const test = plugin.test(config, host);
+  rejectSearch = true;
+  const found = await plugin.search(query(), config, host);
+  delayedProfile.resolve(deniedSession());
+  const tested = await test;
+  ok('a late rejection reuses the replacement session even when its cookie value is unchanged',
+    tested.success && found.length === 1 && host.calls.filter((url) => url.endsWith('/login')).length === 2, host.calls);
+}
+{
+  const interrupted = Promise.withResolvers();
+  const controller = new AbortController();
+  const searchHost = makeHost(() => interrupted.promise);
+  const testHost = makeHost((url) => (url.endsWith('/login') ? loginAnswer() : profileAnswer()));
+  const config = passwordCfg();
+  const search = plugin.search(query(), config, searchHost, controller.signal).catch((error) => error);
+  const test = plugin.test(config, testHost);
+  controller.abort();
+  interrupted.reject(controller.signal.reason);
+  const [error, tested] = await Promise.all([search, test]);
+  ok('a waiting connection test can log in after the search that started the shared login is cancelled',
+    error?.failure === 'timeout' && tested.success && testHost.calls.filter((url) => url.endsWith('/login')).length === 1);
+}
+{
+  const loginResponse = Promise.withResolvers();
+  const controller = new AbortController();
+  const host = makeHost((url) => (url.endsWith('/login') ? loginResponse.promise.then(() => loginAnswer()) : profileAnswer()));
+  const config = passwordCfg();
+  const test = plugin.test(config, host);
+  const search = plugin.search(query(), config, host, controller.signal).catch((error) => error);
+  controller.abort();
+  const error = await Promise.race([search, new Promise(setImmediate)]);
+  loginResponse.resolve();
+  const [tested] = await Promise.all([test, search]);
+  ok('cancelling a waiter releases it while the shared login continues',
+    error?.failure === 'timeout' && tested.success && host.calls.filter((url) => url.endsWith('/login')).length === 1);
+}
+{
+  const oldLogin = Promise.withResolvers();
+  const oldHost = makeHost((url) => (url.endsWith('/login') ? oldLogin.promise : searchAnswer([BOOK])));
+  const newHost = makeHost((url) => (url.endsWith('/login') ? loginAnswer('newkey') : searchAnswer([BOOK])));
+  const config = passwordCfg();
+  const oldSearch = plugin.search(query(), config, oldHost);
+  const updated = { ...config, credential: 'changed' };
+  const newSearch = plugin.search(query(), updated, newHost);
+  oldLogin.resolve(loginAnswer('oldkey'));
+  await Promise.all([oldSearch, newSearch]);
+  await plugin.search(query(), updated, newHost);
+  const newRequests = newHost.reqs.filter(({ url }) => url.endsWith('/search'));
+  ok('a password change gets its own session while the old login is in flight',
+    newRequests.length === 2 && newRequests.every(({ init }) => init.headers.Cookie === 'remix_userid=777; remix_userkey=newkey') &&
+    newHost.calls.filter((url) => url.endsWith('/login')).length === 1);
 }
 
 console.log('forget()');
@@ -490,19 +511,6 @@ console.log('forget()');
   plugin.forget(config.id);
   await plugin.test(config, host);
   ok('drops the held login session when told to', host.calls.filter((u) => u.endsWith('/eapi/user/login')).length === 2, host.calls);
-}
-{
-  const host = makeHost((url) =>
-    url.startsWith('https://z-lib.gd/')
-      ? unreachable()
-      : domainsAnswer([{ domain: 'new-mirror.example', isRedirector: false, contentAvailable: true }]),
-  );
-  const config = cfg({ settings: { mirrors: 'https://mine.example' } });
-  await plugin.keepalive(config, host);
-  plugin.forget(config.id);
-  const next = makeHost((url) => (url.startsWith('https://new-mirror.example/') ? domainsAnswer() : unreachable()));
-  await plugin.keepalive(config, next).catch(() => {});
-  ok('drops the remembered mirror and discovered domains when told to', next.calls.join() === 'https://z-lib.gd/eapi/info/domains,https://mine.example/eapi/info/domains', next.calls);
 }
 
 console.log('resolveFile');
@@ -523,7 +531,7 @@ const release = { guid: '129316134-a03568', title: 'Awakened (The Last Daughter 
 {
   const host = makeHost(() => json({ success: 1, file: { downloadLink: '/dl/abc' } }));
   const file = await plugin.resolveFile(release, cfg(), host);
-  ok('resolves a relative link against the mirror', file.url === 'https://z-lib.gd/dl/abc');
+  ok('resolves a relative link against the configured origin', file.url === 'https://z-lib.gd/dl/abc');
 }
 {
   const host = makeHost(() => json({ success: 0, error: 'Daily limit reached' }));
@@ -533,7 +541,7 @@ const release = { guid: '129316134-a03568', title: 'Awakened (The Last Daughter 
   } catch (error) {
     threw = error;
   }
-  ok('reports a spent allowance as throttled, without failing over', threw?.failure === 'throttled' && host.reqs.length === 1, threw?.message);
+  ok('reports a spent allowance as throttled in one request', threw?.failure === 'throttled' && host.reqs.length === 1, threw?.message);
 }
 {
   const host = makeHost(() => json({ success: 1, file: { allowDownload: false } }));
@@ -554,33 +562,6 @@ const release = { guid: '129316134-a03568', title: 'Awakened (The Last Daughter 
     threw = error;
   }
   ok('refuses a release without a book id', /no Z-Library book id/.test(threw?.message ?? '') && host.reqs.length === 0);
-}
-
-{
-  const config = cfg({ settings: { mirrors: 'fallback.example' } });
-  let simultaneous = false;
-  const file = Promise.withResolvers();
-  const domains = Promise.withResolvers();
-  const waiting = Promise.withResolvers();
-  let readers = 0;
-  const host = makeHost((url) => {
-    if (!simultaneous) return url.startsWith(config.baseUrl) ? wall() : domainsAnswer();
-    const pending = url.endsWith('/file') ? file : domains;
-    return { status: 200, text: () => {
-      if (++readers === 2) waiting.resolve();
-      return pending.promise;
-    } };
-  });
-  await plugin.keepalive(config, host);
-  simultaneous = true;
-  const download = plugin.resolveFile(release, config, host);
-  const refresh = plugin.keepalive(config, host);
-  await waiting.promise;
-  file.resolve(JSON.stringify({ success: 1, file: { downloadLink: '/dl/book' } }));
-  domains.resolve(JSON.stringify({ success: 1, domains: [] }));
-  await refresh;
-  ok('concurrent file and anonymous failover responses retain their own origins',
-    (await download).url === config.baseUrl + '/dl/book' && host.calls.includes('https://fallback.example/eapi/info/domains'));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
