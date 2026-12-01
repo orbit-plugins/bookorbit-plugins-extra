@@ -49,9 +49,10 @@ surfacing as ordinary per-indexer failures.
 ## The plugins
 
 **libgen** parses search pages and resolves files through `/ads.php`. It pages through results
-because other-language rows crowd out common titles on page one. PDF is available in the default
-format list. Existing indexer configurations with an explicit `ebookFormats` list must add `pdf`
-manually to receive PDF results; existing preferences are preserved without a forced migration.
+because other-language rows crowd out common titles on page one. PDF is preselected under
+**Ebook formats** when adding a LibGen indexer in BookOrbit. Existing sources keep their saved
+format selections. To enable PDF on an existing source, select `pdf` under **Ebook formats** and
+save. When no format list is saved, searches use the previous defaults.
 
 **myanonamouse** fetches a `.torrent` with the account's own session and hands it to a torrent
 client. The session is ASN locked and rotates per request, so the plugin saves the rotated value
