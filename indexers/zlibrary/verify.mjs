@@ -92,7 +92,7 @@ const deniedSession = () => json({ success: 0, error: 'Access denied' }, { statu
 
 console.log('declaration');
 ok('targets the contract this build speaks', plugin.apiVersion === 1);
-ok('plugin version', plugin.version === '1.0.3');
+ok('plugin version', plugin.version === '1.0.4');
 ok('signed update channel', plugin.update?.manifestUrl.endsWith('/updates/zlibrary.json') && plugin.update.ed25519PublicKey.length === 43);
 ok('needs a session credential', plugin.requiresCredential === true && plugin.credentialKind === 'sessionId');
 ok('carries ebooks only', JSON.stringify(plugin.mediaKinds) === '["ebook"]');
@@ -114,6 +114,7 @@ console.log('search requests');
   ok('filters formats at the site', body.getAll('extensions[]').join() === 'epub,mobi,azw,azw3,fb2,djvu');
   ok('asks for the request limit', body.get('limit') === '30');
   ok('sends no language filter when none was asked for', body.getAll('languages[]').length === 0);
+  ok('identifies as the mobile client, which search requires', init.headers.source === 'android', init.headers.source);
   ok('sends the session to a search', init.headers.Cookie === 'remix_userid=12345678; remix_userkey=0123456789abcdef0123456789abcdef');
   ok('never follows a redirect', init.redirect === 'manual');
 }

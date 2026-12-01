@@ -131,7 +131,7 @@ const logins = new Map();
 
 export default {
   apiVersion: 1,
-  version: '1.0.3',
+  version: '1.0.4',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/main/updates/zlibrary.json',
     ed25519PublicKey: 'W2ER7l0MxMLSxNvfpF5uNg421kAuGxlwlkyFUcpzHrk',
@@ -291,6 +291,10 @@ async function apiCall(host, origin, path, { method, body, session, cookieMode =
       headers: {
         'User-Agent': USER_AGENT,
         Accept: 'application/json',
+        // The mobile clients identify themselves with this header. Search answers HTTP 400
+        // {"success":0,"error":"Access denied"} without it, logged in or not, while the profile
+        // and catalogue endpoints never check it.
+        source: 'android',
         ...(body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
         ...(session ? { Cookie: session } : {}),
       },
