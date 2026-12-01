@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "type": "myanonamouse",
-  "version": "2.2.0",
-  "sourceUrl": "https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/e0ae1050baf723e21c3a4f83e65c31f2d5275e6c/indexers/myanonamouse/index.mjs",
-  "sha256": "f7369867ba97a69b9d59576c5da9dcf1b34ece3d048daa79120d66be73dec73f",
-  "signature": "8jmLmh+5JPshkJS8zvbD8XClnf/t4qnTHFhaCeYPH9GBmvQFTxZYECCG32dd4x55g1kQJGl14wGZVb0msjVMBA=="
+  "version": "2.3.0",
+  "sourceUrl": "https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/cef533b5a64cd51ca25a9fd92891fbe49f8f631a/indexers/myanonamouse/index.mjs",
+  "sha256": "6e6736167fe2df66e0956f3c5b6aecbcef54ba4c135e68202cbcac05317d3735",
+  "signature": "nPaZTeuSGlP0oJmHxIHFMxF2rB7LzYi6TJMGQ4MLfmIeBLSDXoP6OxKVxoXghlreQpSC2vjRx7Lfdp3wRACpDg=="
 }
