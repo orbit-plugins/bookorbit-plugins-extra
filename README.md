@@ -9,6 +9,7 @@ it. Releasing one is a version bump; see [Releasing](#releasing).
 
 | Plugin            | Media            | Credential          | Grabs        |
 | ----------------- | ---------------- | ------------------- | ------------ |
+| **audiobookbay**  | audiobook        | none                | magnet link  |
 | **libgen**        | ebook            | none                | direct file  |
 | **myanonamouse**  | ebook, audiobook | session id          | torrent file |
 | **zlibrary**      | ebook            | session id or login | direct file  |
@@ -47,6 +48,10 @@ version, re-validation of resolved URLs before a download client sees them, and 
 surfacing as ordinary per-indexer failures.
 
 ## The plugins
+
+**audiobookbay** parses search and details pages and hands a torrent client a magnet link built
+from the public info hash, because the `.torrent` buttons need a login. Search only works with a
+lower-case `?s=` query, and results page by path (`/page/2/?s=...`).
 
 **libgen** parses search pages and resolves files through `/ads.php`. It pages through results
 because other-language rows crowd out common titles on page one. PDF is preselected under
