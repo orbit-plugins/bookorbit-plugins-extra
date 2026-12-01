@@ -132,7 +132,7 @@ const seedboxTouchedAt = new Map();
 
 export default {
   apiVersion: 1,
-  version: '2.2.0',
+  version: '2.3.0',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/main/updates/myanonamouse.json',
     ed25519PublicKey: 'W2ER7l0MxMLSxNvfpF5uNg421kAuGxlwlkyFUcpzHrk',
@@ -162,6 +162,13 @@ export default {
       label: 'Use freeleech wedges',
       hint: 'Request a wedge when grabbing a torrent that is neither freeleech nor VIP. Each successful use spends one wedge from the account.',
       default: false,
+    },
+    {
+      key: 'freeleechWedgeTorrentSizeThreshold',
+      type: 'number',
+      label: 'Use freeleech wedges for torrents larger than (MB)',
+      hint: 'Set a positive size in MB to limit wedges to eligible torrents above that size. Set to 0 to request wedges for all eligible torrents, even when the size is unknown.',
+      default: 0,
     },
   ],
 
@@ -205,9 +212,15 @@ export default {
 
     let downloadUrl = release.downloadUrl;
     if (config.settings?.useFreeleechWedges === true && release.freeleech === false && release.vipOnly === false) {
-      const url = new URL(downloadUrl);
-      url.searchParams.set('fl', '1');
-      downloadUrl = url.href;
+      const threshold = config.settings?.freeleechWedgeTorrentSizeThreshold ?? 0;
+      if (
+        threshold === 0 ||
+        (Number.isFinite(threshold) && threshold > 0 && Number.isFinite(release.sizeBytes) && release.sizeBytes > threshold * 1024 ** 2)
+      ) {
+        const url = new URL(downloadUrl);
+        url.searchParams.set('fl', '1');
+        downloadUrl = url.href;
+      }
     }
     const response = await fetchWithSession(config, host, downloadUrl, { method: 'GET' });
     const body = new Uint8Array(await response.arrayBuffer());
