@@ -58,7 +58,13 @@ save. When no format list is saved, searches use the previous defaults.
 client. The session is ASN locked and rotates per request, so the plugin saves the rotated value
 back through the host. The dynamic seedbox toggle registers the address BookOrbit connects from,
 which is only correct when your download client shares it. Enable **Use freeleech wedges** to
-request a wedge when grabbing a torrent that is neither freeleech nor VIP. This is off by default.
+request a wedge when grabbing a torrent that is neither freeleech nor VIP. This is off by default,
+and no wedge is requested once the account has none left. Before each grab the plugin reads the
+account's unsatisfied torrents and refuses the grab at the class limit, where the tracker would
+otherwise answer with a page that reads as an expired session. A VIP account's VIP torrents are not
+marked as refused. Search results carry narrators, series and position, abridged and dramatized
+editions, completed-download counts, audio details and covers; BookOrbit versions that predate a
+field ignore it.
 
 **zlibrary** uses the account's session to search the ebook API. Set a trusted HTTPS base URL that
 serves the API directly. Only that origin receives the password, session cookies, profile requests,

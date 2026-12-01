@@ -99,13 +99,16 @@ const MEDIAINFO = JSON.stringify({
 });
 
 const search = (host, over = {}, config = cfg()) => plugin.search(query(over), config, host);
+/** A grab asks for the account first; these are the calls after that one. */
+const grabCalls = (host) => host.calls.filter((url) => !url.includes('/jsonLoad.php'));
+const grabReqs = (host) => host.reqs.filter((entry) => !entry.url.includes('/jsonLoad.php'));
 
 console.log('declaration');
 ok('needs a session credential', plugin.requiresCredential === true && plugin.credentialKind === 'sessionId');
 ok('carries ebooks and audiobooks', JSON.stringify(plugin.mediaKinds) === '["ebook","audiobook"]');
 ok('joins a swarm and uses categories', plugin.seedsBack === true && plugin.usesCategories === true);
 ok('targets the contract this build speaks', plugin.apiVersion === 1);
-ok('plugin version', plugin.version === '2.4.0');
+ok('plugin version', plugin.version === '2.5.0');
 ok('offers an opt-in wedge setting', plugin.settingsFields.some((field) => field.key === 'useFreeleechWedges' && field.type === 'boolean' && field.default === false));
 const wedgeThresholdField = plugin.settingsFields.find((field) => field.key === 'freeleechWedgeTorrentSizeThreshold');
 ok('offers a numeric wedge size threshold, defaulting to zero', wedgeThresholdField?.type === 'number' && wedgeThresholdField.default === 0);
@@ -404,6 +407,17 @@ console.log('mediainfo');
   const [r] = await search(host);
   ok('reads a megabit rate', r.audio.bitrateKbps === 1410, r.audio.bitrateKbps);
 }
+// The search API's own shape, captured from a live search on 2026-12-01.
+for (const [name, duration, expected] of [
+  ['reads the clock duration the search API writes', '15:10:15', 15 * 3600 + 10 * 60 + 15],
+  ['reads a clock duration with milliseconds', '09:05:01.250', 9 * 3600 + 5 * 60 + 1],
+  ['leaves a two-part clock unread rather than guessing its units', '15:10', null],
+]) {
+  const info = JSON.stringify({ General: { Title: 'Jurassic Park', Format: 'MPEG-4', Duration: duration }, Audio1: { Channels: '2' } });
+  const host = makeHost(() => json({ data: [{ ...ROW, mediainfo: info }] }));
+  const [r] = await search(host);
+  ok(name, r.audio.durationSeconds === expected, r.audio.durationSeconds);
+}
 {
   // A tracker scans one file of a multi-file set and reports seventeen seconds for a whole book.
   const info = JSON.stringify({ General: { Duration: '17 s' }, Audio1: { Channels: '2' } });
@@ -566,7 +580,7 @@ console.log('fetchTorrentFile()');
     const settings = { useFreeleechWedges: useFreeleech };
     if (threshold !== undefined) settings.freeleechWedgeTorrentSizeThreshold = threshold;
     await plugin.fetchTorrentFile(release, cfg({ settings }), host);
-    ok(`wedge request: ${name}`, host.calls.length === 1 && host.calls[0] === (wedge ? plainUrl + '&fl=1' : plainUrl) && release.downloadUrl === plainUrl);
+    ok(`wedge request: ${name}`, grabCalls(host).length === 1 && grabCalls(host)[0] === (wedge ? plainUrl + '&fl=1' : plainUrl) && release.downloadUrl === plainUrl);
   }
 }
 {
@@ -603,7 +617,7 @@ console.log('dynamic seedbox');
   const host = makeHost((url) => (url.includes('dynamicSeedbox') ? json({ Success: true, msg: 'Completed' }) : bencode()));
   await plugin.fetchTorrentFile({ downloadUrl: 'https://x/1' }, cfg({ settings: { dynamicSeedbox: true } }), host);
   // Before the fetch, because the announce follows within seconds of the client getting the file.
-  ok('registers the address before fetching the torrent', host.calls[0].includes('dynamicSeedbox'), host.calls);
+  ok('registers the address before fetching the torrent', grabCalls(host)[0].includes('dynamicSeedbox'), host.calls);
 }
 {
   // The main host answers the registration with a 403 that reads exactly like a rejected session.
@@ -612,8 +626,8 @@ console.log('dynamic seedbox');
     const host = makeHost((url) => (url.includes('dynamicSeedbox') ? json({ Success: true, msg: 'Completed' }) : bencode()));
     const config = cfg({ baseUrl, settings: { dynamicSeedbox: true } });
     await plugin.fetchTorrentFile({ downloadUrl: 'https://www.myanonamouse.net/tor/download.php?tid=1' }, config, host);
-    ok(`registers on the seedbox host for ${baseUrl}`, host.calls[0] === seedboxUrl, host.calls);
-    ok(`and sends the session there for ${baseUrl}`, host.reqs[0].init.headers.Cookie === 'mam_id=session-abc', host.reqs[0].init);
+    ok(`registers on the seedbox host for ${baseUrl}`, grabCalls(host)[0] === seedboxUrl, host.calls);
+    ok(`and sends the session there for ${baseUrl}`, grabReqs(host)[0].init.headers.Cookie === 'mam_id=session-abc', grabReqs(host)[0].init);
   }
 }
 {
@@ -632,13 +646,13 @@ console.log('dynamic seedbox');
   const host = makeHost((url) => (url.includes('dynamicSeedbox') ? json({ Success: true, msg: 'Completed' }) : bencode()));
   const config = cfg({ baseUrl: 'https://mam.proxy.example/mam/', settings: { dynamicSeedbox: true } });
   await plugin.fetchTorrentFile({ downloadUrl: 'https://mam.proxy.example/mam/tor/download.php?tid=1' }, config, host);
-  ok('registers through a custom base unchanged', host.calls[0] === 'https://mam.proxy.example/mam/json/dynamicSeedbox.php', host.calls);
+  ok('registers through a custom base unchanged', grabCalls(host)[0] === 'https://mam.proxy.example/mam/json/dynamicSeedbox.php', host.calls);
 }
 {
   // A suffix match on the bare name would send a lookalike domain the tracker's session.
   const host = makeHost((url) => (url.includes('dynamicSeedbox') ? json({ Success: true, msg: 'Completed' }) : bencode()));
   await plugin.fetchTorrentFile({ downloadUrl: 'https://x/1' }, cfg({ baseUrl: 'https://notmyanonamouse.net', settings: { dynamicSeedbox: true } }), host);
-  ok('does not treat a lookalike domain as the tracker', host.calls[0] === 'https://notmyanonamouse.net/json/dynamicSeedbox.php', host.calls);
+  ok('does not treat a lookalike domain as the tracker', grabCalls(host)[0] === 'https://notmyanonamouse.net/json/dynamicSeedbox.php', host.calls);
 }
 {
   const config = cfg({ settings: { dynamicSeedbox: true } });
@@ -698,6 +712,229 @@ console.log('test() and keepalive()');
   const host = makeHost((url) => (url.includes('dynamicSeedbox') ? json({ Success: true, msg: 'ok' }) : json({ unread: 0 })));
   await plugin.keepalive(cfg({ settings: { dynamicSeedbox: true } }), host);
   ok('keepalive refreshes the seedbox registration too', host.calls.some((u) => u.includes('dynamicSeedbox')));
+}
+
+console.log('optional fields');
+{
+  const host = makeHost(() => json({ data: [ROW] }));
+  await search(host);
+  const body = JSON.parse(host.reqs[0].init.body);
+  ok('asks for MediaInfo, which is absent without the flag', body.mediaInfo === true);
+  ok('asks for cover thumbnails', body.thumbnail === true);
+}
+
+console.log('series');
+const seriesOf = async (series_info) => (await search(makeHost(() => json({ data: [{ ...ROW, series_info }] }))))[0].series;
+{
+  const pack = await seriesOf('{"67": ["Love at Stake", "01-16, 13.5"]}');
+  ok('reads a pack position as written, without the padding', JSON.stringify(pack) === '[{"name":"Love at Stake","position":"1-16, 13.5"}]', pack);
+  const single = await seriesOf('{"9": ["The Expanse", "03"]}');
+  ok('reads one book of a series', JSON.stringify(single) === '[{"name":"The Expanse","position":"3"}]', single);
+  const decimal = await seriesOf('{"9": ["Mistborn", "0.5"], "10": ["Cosmere", "13.05"]}');
+  ok('keeps zeros that are part of the number', decimal?.[0]?.position === '0.5' && decimal?.[1]?.position === '13.05', decimal);
+  const both = await seriesOf('{"1": ["The Expanse", "3"], "2": ["The Expanse", "3"], "3": ["Expanse Universe", ""]}');
+  ok('keeps each series once, with or without a position', JSON.stringify(both) === '[{"name":"The Expanse","position":"3"},{"name":"Expanse Universe"}]', both);
+  const bare = await seriesOf('{"4": "Discworld"}');
+  ok('reads the older id:name shape as a series with no position', JSON.stringify(bare) === '[{"name":"Discworld"}]', bare);
+  const escaped = await seriesOf('{"5": ["Ender&#039;s Saga", "1"]}');
+  ok('decodes an escaped series name', escaped?.[0]?.name === "Ender's Saga", escaped);
+}
+for (const [name, raw] of [
+  ['absent', undefined],
+  ['empty', ''],
+  ['an empty map', '{}'],
+  ['a list', '[]'],
+  ['not json', 'not json'],
+  ['only blank names', '{"1": ["  ", "2"]}'],
+]) {
+  ok(`no series when the field is ${name}`, (await seriesOf(raw)) === undefined);
+}
+
+console.log('edition markers');
+const rowWith = async (over) => (await search(makeHost(() => json({ data: [{ ...ROW, ...over }] }))))[0];
+{
+  ok('reads "unabridged" in the tags as unabridged', (await rowWith({ tags: 'Love at Stake series unabridged 64-128 Kbps' })).abridged === false);
+  ok('reads "abridged" in the title as abridged', (await rowWith({ name: 'Dune (Abridged)', tags: '' })).abridged === true);
+  ok('says nothing about a release that names neither', !('abridged' in (await rowWith({ tags: 'Fiction Science Fiction mp3' }))));
+  ok('reads a full cast as dramatized', (await rowWith({ tags: 'Full Cast unabridged' })).dramatized === true);
+  ok('reads GraphicAudio as dramatized', (await rowWith({ name: 'The Stormlight Archive (GraphicAudio)' })).dramatized === true);
+  ok('reads a radio drama as dramatized', (await rowWith({ tags: 'BBC radio drama' })).dramatized === true);
+  ok('does not call an ordinary reading dramatized', !('dramatized' in (await rowWith({ tags: 'unabridged narrated' }))));
+}
+
+console.log('completed downloads');
+{
+  ok('reads how many have completed the download', (await rowWith({ times_completed: '1240' })).grabs === 1240);
+  ok('states nothing when the count is absent', !('grabs' in (await rowWith({}))));
+  ok('states nothing when the count is blank, rather than zero', !('grabs' in (await rowWith({ times_completed: '' }))));
+}
+
+console.log('escaped text');
+{
+  const found = await rowWith({ name: 'Rock &amp; Roll &#8211; A History', author_info: '{"1":"Tim O&#039;Brien"}', narrator_info: '{"2":"Ray &quot;R&quot; Porter"}' });
+  ok('decodes the title', found.title === 'Rock & Roll – A History', found.title);
+  ok('decodes the author', found.author === "Tim O'Brien", found.author);
+  ok('decodes the narrators', found.narrators?.[0] === 'Ray "R" Porter', found.narrators);
+  ok('leaves an unknown entity as written', (await rowWith({ name: 'Fish &chips; and &zz;' })).title === 'Fish &chips; and &zz;');
+}
+
+console.log('covers');
+{
+  const stated = await rowWith({ thumbnail: 'https://cdn.myanonamouse.net/t/p/small/481516.webp?0' });
+  ok('uses the thumbnail the row states', stated.coverUrl === 'https://cdn.myanonamouse.net/t/p/small/481516.webp?0', stated.coverUrl);
+  const unstated = await rowWith({});
+  ok('falls back to the tracker thumbnail address', unstated.coverUrl === 'https://cdn.myanonamouse.net/t/p/small/481516.webp', unstated.coverUrl);
+  const foreign = await rowWith({ thumbnail: 'https://evil.example/cover.webp' });
+  ok('never takes a cover from another domain', foreign.coverUrl === 'https://cdn.myanonamouse.net/t/p/small/481516.webp', foreign.coverUrl);
+  const proxy = cfg({ baseUrl: 'https://mam.proxy.example/mam/' });
+  const [viaProxy] = await plugin.search(query(), proxy, makeHost(() => json({ data: [ROW] })));
+  ok('guesses no address behind a proxy', !('coverUrl' in viaProxy), viaProxy.coverUrl);
+  const [relative] = await plugin.search(query(), proxy, makeHost(() => json({ data: [{ ...ROW, thumbnail: '/t/p/small/1.webp' }] })));
+  ok('resolves a relative thumbnail against the proxy', relative.coverUrl === 'https://mam.proxy.example/t/p/small/1.webp', relative.coverUrl);
+  ok('offers no full poster behind a proxy', !('coverLargeUrl' in viaProxy));
+
+  // `poster_type` as a live search states it, captured on 2026-12-01.
+  const jpeg = await rowWith({ poster_type: 'image/jpeg' });
+  ok('offers the full JPEG poster', jpeg.coverLargeUrl === 'https://cdn.myanonamouse.net/t/p/large/481516.jpeg', jpeg.coverLargeUrl);
+  ok('keeps the thumbnail beside it', jpeg.coverUrl === 'https://cdn.myanonamouse.net/t/p/small/481516.webp', jpeg.coverUrl);
+  const png = await rowWith({ poster_type: 'image/png' });
+  ok('names the full poster by its own type', png.coverLargeUrl === 'https://cdn.myanonamouse.net/t/p/large/481516.png', png.coverLargeUrl);
+  const none = await rowWith({ poster_type: '' });
+  ok('asks for no cover where the tracker says there is no poster', !('coverUrl' in none) && !('coverLargeUrl' in none), none.coverUrl);
+  ok('offers only the thumbnail where the poster type is not stated', !('coverLargeUrl' in unstated) && Boolean(unstated.coverUrl));
+  const odd = await rowWith({ poster_type: 'image/svg+xml' });
+  ok('offers no full poster of a type it cannot name', !('coverLargeUrl' in odd) && Boolean(odd.coverUrl));
+}
+{
+  const image = (type = 'image/webp', bytes = new Uint8Array([0x52, 0x49, 0x46, 0x46])) => res(bytes, { headers: { 'content-type': type } });
+  const cover = { coverUrl: 'https://cdn.myanonamouse.net/t/p/small/1.webp' };
+  {
+    const host = makeHost(() => image());
+    const out = await plugin.fetchCover(cover, cfg(), host);
+    ok('fetches the cover with the session', host.reqs[0].init.headers.Cookie === 'mam_id=session-abc' && host.calls[0] === cover.coverUrl);
+    ok('returns its bytes and type', out?.contentType === 'image/webp' && out.bytes instanceof Uint8Array && out.bytes.byteLength === 4, out);
+  }
+  {
+    const host = makeHost(() => image());
+    const out = await plugin.fetchCover({ coverUrl: 'https://evil.example/c.webp' }, cfg(), host);
+    ok('refuses a cover on another domain without asking it anything', out === null && host.reqs.length === 0);
+  }
+  {
+    const host = makeHost(() => image());
+    const out = await plugin.fetchCover({ coverUrl: 'https://notmyanonamouse.net/c.webp' }, cfg(), host);
+    ok('refuses a lookalike domain', out === null && host.reqs.length === 0);
+  }
+  {
+    const out = await plugin.fetchCover({}, cfg(), makeHost(() => image()));
+    ok('has nothing to fetch for a release with no cover', out === null);
+  }
+  for (const [name, response] of [
+    ['missing', () => res('not found', { status: 404, headers: { 'content-type': 'text/html' } })],
+    ['a login page', () => res('<html>login</html>', { headers: { 'content-type': 'text/html' } })],
+    ['an SVG', () => image('image/svg+xml', new TextEncoder().encode('<svg onload="x()"/>'))],
+    ['empty', () => image('image/jpeg', new Uint8Array())],
+    ['too large to be a thumbnail', () => image('image/jpeg', new Uint8Array(3 * 1024 * 1024))],
+  ]) {
+    const out = await plugin.fetchCover(cover, cfg(), makeHost(response));
+    ok(`returns no cover when it is ${name}`, out === null, out);
+  }
+}
+
+console.log('account');
+const ACCOUNT = {
+  uid: 4242,
+  username: 'someone',
+  classname: 'Power User',
+  vip_until: null,
+  ratio: 12.34,
+  seedbonus: 56789,
+  wedges: 3,
+  snatch_summary: { unsat: { count: 12, red: false, size: 1024, limit: 50 } },
+};
+{
+  const host = makeHost(() => json(ACCOUNT));
+  const status = await plugin.account(cfg(), host);
+  ok('asks the cheap account endpoint', host.calls[0] === 'https://www.myanonamouse.net/jsonLoad.php?snatch_summary');
+  ok(
+    'describes the account',
+    JSON.stringify(status) === '{"className":"Power User","ratio":12.34,"bonusPoints":56789,"freeleechTokens":3,"unsatisfied":{"count":12,"limit":50}}',
+    status,
+  );
+  ok('leaves the username and id behind', !JSON.stringify(status).includes('someone') && !JSON.stringify(status).includes('4242'));
+}
+{
+  const status = await plugin.account(cfg(), makeHost(() => json({ ...ACCOUNT, vip_until: '2099-01-02 03:04:05', snatch_summary: { unsat: { count: 4, limit: 0 } } })));
+  ok('states when VIP lapses', status.vipUntil === '2099-01-02T03:04:05.000Z', status.vipUntil);
+  ok('reads a zero limit as unstated rather than enforcing it', status.unsatisfied?.limit === null, status.unsatisfied);
+}
+{
+  const status = await plugin.account(cfg(), makeHost(() => json({ ratio: 'Inf.', seedbonus: '1,234', wedges: '' })));
+  ok('reads a sparse answer field by field', JSON.stringify(status) === '{"bonusPoints":1234}', status);
+}
+{
+  const err = await plugin.account(cfg(), makeHost(() => res('<html>login</html>'))).catch((e) => e);
+  ok('reports an expired session as one', err.code === 'unauthorized', err.message);
+}
+
+console.log('grabbing against the account');
+{
+  const host = makeHost((url) => (url.includes('/jsonLoad.php') ? json({ ...ACCOUNT, snatch_summary: { unsat: { count: 50, limit: 50 } } }) : bencode()));
+  const err = await plugin.fetchTorrentFile({ downloadUrl: 'https://x/1' }, cfg(), host).catch((e) => e);
+  ok('refuses a grab at the unsatisfied limit', err.code === 'error' && /50 of its 50/.test(err.message), err.message);
+  ok('and never downloads the torrent', grabCalls(host).length === 0, host.calls);
+}
+{
+  const host = makeHost((url) => (url.includes('/jsonLoad.php') ? json({ ...ACCOUNT, snatch_summary: { unsat: { count: 49, limit: 50 } } }) : bencode()));
+  const out = await plugin.fetchTorrentFile({ downloadUrl: 'https://x/1' }, cfg(), host);
+  ok('grabs with room under the limit', out instanceof Uint8Array && grabCalls(host).length === 1);
+}
+{
+  const host = makeHost((url) => (url.includes('/jsonLoad.php') ? res('', { status: 500 }) : bencode()));
+  const out = await plugin.fetchTorrentFile({ downloadUrl: 'https://x/1' }, cfg(), host);
+  ok('still grabs when the account cannot be read', out instanceof Uint8Array);
+  ok('and says so in the log', host.logs.some((m) => /without the account check/.test(m)), host.logs);
+}
+{
+  const host = makeHost((url) => (url.includes('/jsonLoad.php') ? json({ ...ACCOUNT, wedges: 0 }) : bencode()));
+  const release = { downloadUrl: 'https://www.myanonamouse.net/tor/download.php?tid=1', freeleech: false, vipOnly: false, sizeBytes: 1 };
+  await plugin.fetchTorrentFile(release, cfg({ settings: { useFreeleechWedges: true } }), host);
+  ok('asks for no wedge the account does not have', grabCalls(host)[0] === release.downloadUrl, host.calls);
+  ok('and says why', host.logs.some((m) => /no wedges left/.test(m)), host.logs);
+}
+
+console.log('a VIP account');
+{
+  const vipRow = { ...ROW, vip: '1', fl_vip: '1', free: '0' };
+  const config = cfg();
+  const [before] = await plugin.search(query(), config, makeHost(() => json({ data: [vipRow] })));
+  ok('marks a VIP torrent before the account is known', before.vipOnly === true && before.freeleech === false);
+
+  await plugin.account(config, makeHost(() => json({ ...ACCOUNT, classname: 'VIP' })));
+  const [after] = await plugin.search(query(), config, makeHost(() => json({ data: [vipRow] })));
+  ok('does not mark it once the account is known to be VIP', after.vipOnly === false, after);
+  ok('and counts it as freeleech, which it is for a VIP', after.freeleech === true, after);
+
+  plugin.forget(config.id);
+  const [forgotten] = await plugin.search(query(), config, makeHost(() => json({ data: [vipRow] })));
+  ok('forgets the account with the session', forgotten.vipOnly === true);
+}
+{
+  const config = cfg();
+  await plugin.account(config, makeHost(() => json({ ...ACCOUNT, classname: 'Power User', vip_until: '2099-01-01 00:00:00' })));
+  const [found] = await plugin.search(query(), config, makeHost(() => json({ data: [{ ...ROW, vip: '1' }] })));
+  ok('treats paid VIP time as VIP', found.vipOnly === false);
+}
+{
+  const config = cfg();
+  await plugin.account(config, makeHost(() => json({ ...ACCOUNT, classname: 'Power User', vip_until: '2001-01-01 00:00:00' })));
+  const [found] = await plugin.search(query(), config, makeHost(() => json({ data: [{ ...ROW, vip: '1' }] })));
+  ok('does not treat lapsed VIP time as VIP', found.vipOnly === true);
+}
+{
+  const config = cfg();
+  await plugin.keepalive(config, makeHost(() => json({ ...ACCOUNT, classname: 'Elite VIP' })));
+  const [found] = await plugin.search(query(), config, makeHost(() => json({ data: [{ ...ROW, vip: '1' }] })));
+  ok('learns the account from the keepalive too', found.vipOnly === false);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

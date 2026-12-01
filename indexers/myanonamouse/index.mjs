@@ -40,6 +40,25 @@ const MAX_REFUSAL_BYTES = 8 * 1024;
 const MAX_REFUSAL_CHARS = 200;
 /** Anything shorter described one file of a multi-file set, not the release. */
 const MIN_PLAUSIBLE_DURATION_SECONDS = 10 * 60;
+/** A thumbnail is tens of kilobytes and a full poster a few hundred; anything past this is neither. */
+const MAX_COVER_BYTES = 2 * 1024 * 1024;
+/** Raster types only: an SVG is a document that can carry script, and nothing here needs one. */
+const COVER_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif']);
+/** Where the tracker keeps its cover images, for a row that does not state one. */
+const COVER_ORIGIN = 'https://cdn.myanonamouse.net';
+/**
+ * The full poster keeps the uploaded file's own type, which the row states as `poster_type`; the
+ * small one is always WebP. Measured 2026-12-01 over 100 results: 94 JPEG, 3 PNG, 3 with none.
+ */
+const POSTER_EXTENSIONS = { 'image/jpeg': 'jpeg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp' };
+
+/**
+ * Edition markers, read from the release name and the uploader's tags. `\b` keeps "abridged" from
+ * matching inside "unabridged", which is the word nearly every audiobook tag list carries.
+ */
+const ABRIDGED = /\babridged\b/i;
+const UNABRIDGED = /\bunabridged\b/i;
+const DRAMATIZED = /\b(?:dramati[sz](?:ed|ation)|full[\s-]cast|graphic\s?audio|audio\s?drama|radio\s(?:drama|play))\b/i;
 
 /** The tracker refuses anything outside this, and a request may ask for fewer than five. */
 const MIN_PER_PAGE = 5;
@@ -129,10 +148,16 @@ const sessions = new Map();
 const MAX_SESSION_LINEAGE = 16;
 /** When the seedbox registration was last attempted per indexer, to respect the hourly limit. */
 const seedboxTouchedAt = new Map();
+/**
+ * The account behind each indexer as the tracker last described it, refreshed by every test,
+ * keepalive and grab. Search reads it rather than asking again, so a VIP account's rows are not
+ * marked as refusing it without spending a request per search.
+ */
+const accounts = new Map();
 
 export default {
   apiVersion: 1,
-  version: '2.4.0',
+  version: '2.5.0',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/main/updates/myanonamouse.json',
     ed25519PublicKey: 'W2ER7l0MxMLSxNvfpF5uNg421kAuGxlwlkyFUcpzHrk',
@@ -190,7 +215,7 @@ export default {
     if (!config.credential) return { success: false, error: 'MyAnonaMouse needs a mam_id session id before it can be tested' };
     try {
       const response = await call(config, host, `${KEEPALIVE_PATH}?snatch_summary`, { method: 'GET' });
-      await readJson(config, host, response);
+      rememberAccount(config, await readJson(config, host, response));
       return { success: true, indexerName: 'MyAnonaMouse' };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -206,6 +231,18 @@ export default {
   async fetchTorrentFile(release, config, host) {
     if (!release.downloadUrl) throw host.fail('error', 'That release has no download link');
 
+    // Asked fresh rather than read from the keepalive's copy: every grab adds to the count, and a
+    // run of approvals would sail past a limit a stale figure still showed room under.
+    const account = await currentAccount(config, host);
+    const unsatisfied = account?.unsatisfied;
+    if (unsatisfied?.limit && unsatisfied.count >= unsatisfied.limit) {
+      // Otherwise the tracker answers the download with a page that reads as an expired session.
+      throw host.fail(
+        'error',
+        `the account already has ${unsatisfied.count} of its ${unsatisfied.limit} allowed unsatisfied torrents, and the tracker refuses new downloads until some are seeded for 72 hours`,
+      );
+    }
+
     // Before the fetch rather than after: the announce follows within seconds of the download
     // client being handed the file, and the registration has to already be in place by then.
     await authorizeSeedbox(config, host);
@@ -213,7 +250,9 @@ export default {
     let downloadUrl = release.downloadUrl;
     if (config.settings?.useFreeleechWedges === true && release.freeleech === false && release.vipOnly === false) {
       const threshold = config.settings?.freeleechWedgeTorrentSizeThreshold ?? 0;
-      if (
+      if (account?.freeleechTokens === 0) {
+        host.logger.log(`[mam.wedge] [skip] indexerId=${config.id} - the account has no wedges left, so none is requested`);
+      } else if (
         threshold === 0 ||
         (Number.isFinite(threshold) && threshold > 0 && Number.isFinite(release.sizeBytes) && release.sizeBytes > threshold * 1024 ** 2)
       ) {
@@ -242,10 +281,43 @@ export default {
   async keepalive(config, host) {
     if (!config.credential) return;
     const response = await call(config, host, `${KEEPALIVE_PATH}?snatch_summary`, { method: 'GET' });
-    await readJson(config, host, response);
+    rememberAccount(config, await readJson(config, host, response));
     // A home connection's address moves on its own schedule, so the registration is refreshed on
     // the same tick rather than only when somebody happens to grab something.
     await authorizeSeedbox(config, host);
+  },
+
+  /**
+   * The account's standing, for the indexer's settings page. The unsatisfied count is the figure
+   * that matters: past the class limit the tracker refuses every new download. Ignored by hosts
+   * older than the method.
+   */
+  async account(config, host) {
+    const response = await call(config, host, `${KEEPALIVE_PATH}?snatch_summary`, { method: 'GET' });
+    return rememberAccount(config, await readJson(config, host, response));
+  },
+
+  /**
+   * The cover at `release.coverUrl`, fetched with the session because the tracker's image host is
+   * behind the same login. A host after the full poster passes its address there in place of the
+   * thumbnail's. Null for anything that is not an image this host can safely serve. Ignored by
+   * hosts older than the method.
+   */
+  async fetchCover(release, config, host) {
+    const url = coverAddress(release.coverUrl, config);
+    if (!url) return null;
+
+    const session = liveSession(config);
+    const response = await host.fetch(url, { method: 'GET', headers: session ? { Cookie: `mam_id=${session}` } : {} });
+    await captureRotatedSession(config, host, response);
+
+    const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    if (!response.ok || !COVER_TYPES.has(contentType)) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const bytes = await readUpTo(response, MAX_COVER_BYTES);
+    return bytes && bytes.byteLength > 0 ? { bytes, contentType } : null;
   },
 
   /**
@@ -261,6 +333,8 @@ function forgetIndexer(indexerId) {
   sessions.delete(indexerId);
   // A new session may carry the dynamic seedbox permission the old one lacked.
   seedboxTouchedAt.delete(indexerId);
+  // And may belong to another account altogether.
+  accounts.delete(indexerId);
 }
 
 async function runSearch(query, config, host, broaden) {
@@ -315,6 +389,10 @@ function searchBody(query, config, host, broaden) {
     // Absent without this. Coverage measured at four rows in six on 2026-08-20, and the field is
     // not always an ISBN - `ASIN:B08G9PRS1K` appears in it - which BookOrbit's normalisation drops.
     isbn: true,
+    // Absent without this too, which left bitrate, channels and duration unread from 2.0.0 until
+    // 2.5.0 despite the parser below. Empty for ebooks and for audiobooks uploaded without it.
+    mediaInfo: true,
+    thumbnail: true,
     perpage: Math.min(MAX_PER_PAGE, Math.max(MIN_PER_PAGE, query.limit)),
   };
 
@@ -491,7 +569,8 @@ function extractCookie(response, name) {
  * side of either pair would drop every row on the floor as an empty result rather than an error.
  */
 function toRelease(row, config) {
-  const title = (row.title ?? row.name)?.trim();
+  const rawTitle = row.title ?? row.name;
+  const title = typeof rawTitle === 'string' ? decodeEntities(rawTitle).trim() : '';
   const id = row.id === undefined || row.id === null || row.id === '' ? null : String(row.id);
   if (!title || id === null) return null;
 
@@ -502,9 +581,17 @@ function toRelease(row, config) {
   const format = (row.filetype ?? row.filetypes)?.trim().toLowerCase();
   const author = readAuthor(row.author_info);
   const narrators = readNarrators(row.narrator_info);
+  const series = readSeries(row.series_info);
   const fileCount = toNumber(row.numfiles);
+  const grabs = toNumber(row.times_completed);
   const publishedAt = parseAdded(row.added);
   const audio = readAudio(row.mediainfo);
+  const coverUrl = readCover(row.thumbnail, id, config, row.poster_type);
+  const coverLargeUrl = coverUrl ? readLargeCover(id, config, row.poster_type) : null;
+  // The tags are the uploader's free text, so they are only ever read for these few words.
+  const described = `${title} ${typeof row.tags === 'string' ? row.tags : ''}`;
+  const abridged = ABRIDGED.test(described) ? true : UNABRIDGED.test(described) ? false : null;
+  const vipAccount = isVipAccount(accounts.get(config.id));
 
   return {
     guid: id,
@@ -518,23 +605,174 @@ function toRelease(row, config) {
     ...(format ? { format } : {}),
     ...(row.lang_code ? { language: row.lang_code } : {}),
     ...(author ? { author } : {}),
-    // A host older than the field ignores it.
+    // A host older than these fields ignores them.
     ...(narrators.length > 0 ? { narrators } : {}),
+    ...(series.length > 0 ? { series } : {}),
+    ...(abridged !== null ? { abridged } : {}),
+    ...(DRAMATIZED.test(described) ? { dramatized: true } : {}),
+    ...(grabs !== null ? { grabs } : {}),
+    ...(coverUrl ? { coverUrl } : {}),
+    ...(coverLargeUrl ? { coverLargeUrl } : {}),
     ...(typeof row.isbn === 'string' && row.isbn.trim() ? { isbn: row.isbn.trim() } : {}),
     // The tracker states a delay of five to twenty minutes on this, so it marks a row in the
     // picker and is never filtered on.
     alreadyGrabbed: isTruthyFlag(row.my_snatched),
-    // `fl_vip` is deliberately not consulted here: the tracker defines it as freeleech *or* VIP, so
+    // `fl_vip` is only consulted for a VIP account: the tracker defines it as freeleech *or* VIP, so
     // a VIP-only torrent sets it while still costing download for anyone who is not a VIP member.
-    freeleech: isTruthyFlag(row.free) || isTruthyFlag(row.personal_freeleech),
+    freeleech: isTruthyFlag(row.free) || isTruthyFlag(row.personal_freeleech) || (vipAccount && isTruthyFlag(row.fl_vip)),
     // Which is also what makes the pair readable the other way round. `fl_vip` without `free` can
     // only be the VIP half, and the tracker refuses that download with "you are not VIP or higher"
     // rather than letting it through, so the picker says so before the approver spends a grab.
-    vipOnly: isTruthyFlag(row.vip) || (isTruthyFlag(row.fl_vip) && !isTruthyFlag(row.free)),
+    vipOnly: !vipAccount && (isTruthyFlag(row.vip) || (isTruthyFlag(row.fl_vip) && !isTruthyFlag(row.free))),
     ...(publishedAt ? { publishedAt } : {}),
     ...(audio ? { audio } : {}),
     ...(fileCount !== null ? { fileCount } : {}),
   };
+}
+
+/**
+ * Every series the tracker files the release under, with the position it states. The position is
+ * kept as written, since a pack states "01-16, 13.5" and that range is what tells it from one book;
+ * only leading zeros go, which the tracker pads with and nobody reads.
+ */
+function readSeries(raw) {
+  const parsed = parseObject(raw);
+  if (!parsed) return [];
+  const seen = new Set();
+  const entries = [];
+  for (const value of Object.values(parsed)) {
+    const [name, position] = Array.isArray(value) ? value : [value];
+    if (typeof name !== 'string' || !decodeEntities(name).trim()) continue;
+    const cleanName = decodeEntities(name).trim();
+    const cleanPosition =
+      typeof position === 'string' || typeof position === 'number'
+        ? String(position)
+            .trim()
+            .replace(/(^|[^\d.])0+(?=\d)/g, '$1')
+            .replace(/\s*-\s*/g, '-')
+            .replace(/\s*,\s*/g, ', ')
+        : '';
+    const key = `${cleanName.toLowerCase()}|${cleanPosition}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push(cleanPosition ? { name: cleanName, position: cleanPosition } : { name: cleanName });
+  }
+  return entries;
+}
+
+/**
+ * The thumbnail the row states, or the tracker's usual address for one where it states none and
+ * the base is the tracker's own; a proxy's image host is not knowable from here. A cover that turns
+ * out not to exist costs one request when it is first shown and is then simply absent.
+ */
+function readCover(raw, id, config, posterType) {
+  const stated = typeof raw === 'string' && raw.trim() ? coverAddress(raw.trim(), config) : null;
+  if (stated) return stated;
+  // An empty type is the tracker saying the release has no poster; asking anyway is a sure 404.
+  if (posterType === '') return null;
+  return isTrackerHost(new URL(config.baseUrl).hostname) ? `${COVER_ORIGIN}/t/p/small/${encodeURIComponent(id)}.webp` : null;
+}
+
+/** The full-size poster, for a picker that opens a cover larger. Only where the type says which file. */
+function readLargeCover(id, config, posterType) {
+  const extension = typeof posterType === 'string' ? POSTER_EXTENSIONS[posterType.trim().toLowerCase()] : undefined;
+  if (!extension || !isTrackerHost(new URL(config.baseUrl).hostname)) return null;
+  return `${COVER_ORIGIN}/t/p/large/${encodeURIComponent(id)}.${extension}`;
+}
+
+/**
+ * Null for anything that is not on the tracker's own domain or the configured base. The session
+ * cookie goes with the request, so a cover address is never allowed to point anywhere else.
+ */
+function coverAddress(raw, config) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let url;
+  try {
+    url = new URL(raw.trim(), config.baseUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  if (url.username || url.password) return null;
+  const base = new URL(config.baseUrl);
+  if (url.protocol === 'http:' && base.protocol !== 'http:') return null;
+  return isTrackerHost(url.hostname) || url.host === base.host ? url.href : null;
+}
+
+function isTrackerHost(hostname) {
+  return hostname === TRACKER_DOMAIN || hostname.endsWith(`.${TRACKER_DOMAIN}`);
+}
+
+/** Reads at most `limit` bytes. Null when the body is longer, rather than a truncated image. */
+async function readUpTo(response, limit) {
+  if (!response.body) return new Uint8Array(await response.arrayBuffer());
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) return null;
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const merged = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+/**
+ * The account fields worth showing, from `jsonLoad.php?snatch_summary`. The username and id are
+ * left behind: nothing here needs them, and the settings page is not the place to repeat them.
+ */
+function rememberAccount(config, payload) {
+  const unsat = payload?.snatch_summary?.unsat;
+  const count = toNumber(unsat?.count);
+  const limit = toNumber(unsat?.limit);
+  const vipUntil = parseAdded(payload?.vip_until);
+  const ratio = toNumber(payload?.ratio);
+  const bonusPoints = toNumber(payload?.seedbonus);
+  const freeleechTokens = toNumber(payload?.wedges);
+  const className = typeof payload?.classname === 'string' ? decodeEntities(payload.classname).trim() : '';
+  const status = {
+    ...(className ? { className } : {}),
+    ...(vipUntil ? { vipUntil } : {}),
+    ...(ratio !== null ? { ratio } : {}),
+    ...(bonusPoints !== null ? { bonusPoints } : {}),
+    ...(freeleechTokens !== null ? { freeleechTokens } : {}),
+    // A limit of zero would refuse everything, so it is read as unstated rather than enforced.
+    ...(count !== null ? { unsatisfied: { count, limit: limit !== null && limit > 0 ? limit : null } } : {}),
+  };
+  accounts.set(config.id, status);
+  return status;
+}
+
+/** Never throws: a grab is not refused because the tracker would not describe the account. */
+async function currentAccount(config, host) {
+  try {
+    const response = await call(config, host, `${KEEPALIVE_PATH}?snatch_summary`, { method: 'GET' });
+    return rememberAccount(config, await readJson(config, host, response));
+  } catch (error) {
+    host.logger.warn(
+      `[mam.account] [fail] indexerId=${config.id} error="${error instanceof Error ? error.message : String(error)}" - grabbing without the account check`,
+    );
+    return null;
+  }
+}
+
+/** Paid VIP carries an end date; the permanent classes say so in their name. */
+function isVipAccount(status) {
+  if (!status) return false;
+  if (status.vipUntil && Date.parse(status.vipUntil) > Date.now()) return true;
+  return /\bvip\b/i.test(status.className ?? '');
 }
 
 /**
@@ -543,14 +781,8 @@ function toRelease(row, config) {
  * 126k stereo. Coverage is partial, so every field degrades to null on its own.
  */
 function readAudio(raw) {
-  if (!raw || raw === '{}') return null;
-
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
+  const parsed = parseObject(raw);
+  if (!parsed) return null;
 
   const track = parsed.Audio1 ?? {};
   const duration = parseDuration(parsed.General?.Duration);
@@ -579,8 +811,14 @@ function parseRate(value, unit) {
   return Number.isFinite(scaled) ? Math.round(scaled / unit) : null;
 }
 
+/**
+ * The search API writes a clock, "15:10:15" (seen 2026-12-01); MediaInfo's own text form is
+ * "16 h 20 min". A clock with two parts could be hours or minutes first, so only three are read.
+ */
 function parseDuration(value) {
   if (typeof value !== 'string') return null;
+  const clock = /^\s*(\d+):([0-5]\d):([0-5]\d)(?:\.\d+)?\s*$/.exec(value);
+  if (clock) return Number(clock[1]) * 3600 + Number(clock[2]) * 60 + Number(clock[3]);
   let seconds = 0;
   for (const [, amount, unit] of value.matchAll(/(\d+)\s*(h|min|mn|s)\b/gi)) {
     const scale = /^h/i.test(unit) ? 3600 : /^s/i.test(unit) ? 1 : 60;
@@ -591,14 +829,8 @@ function parseDuration(value) {
 
 /** The tracker states an author map keyed by its own author ids. */
 function readAuthor(raw) {
-  if (!raw) return undefined;
-  try {
-    const parsed = JSON.parse(raw);
-    const names = Object.values(parsed).filter((name) => typeof name === 'string' && name.trim());
-    return names.length > 0 ? names.slice(0, 3).join(', ') : undefined;
-  } catch {
-    return undefined;
-  }
+  const names = readNames(raw);
+  return names.length > 0 ? names.slice(0, 3).join(', ') : undefined;
 }
 
 /**
@@ -606,15 +838,44 @@ function readAuthor(raw) {
  * is cut here: a series pack names one reader per book, and the host decides how many fit on a row.
  */
 function readNarrators(raw) {
-  if (!raw) return [];
+  return readNames(raw);
+}
+
+function readNames(raw) {
+  const parsed = parseObject(raw);
+  if (!parsed) return [];
+  const names = Object.values(parsed)
+    .filter((name) => typeof name === 'string')
+    .map((name) => decodeEntities(name).trim())
+    .filter(Boolean);
+  return [...new Set(names)];
+}
+
+/** The tracker sends its maps as JSON inside a string; an object is taken as it is. */
+function parseObject(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') return Array.isArray(raw) ? null : raw;
+  if (typeof raw !== 'string') return null;
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return [];
-    const names = Object.values(parsed).filter((name) => typeof name === 'string' && name.trim()).map((name) => name.trim());
-    return [...new Set(names)];
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * The site stores names and titles HTML-escaped, so "O&#039;Brien" would otherwise reach a chip
+ * as written. Only the entities text actually carries; markup is never produced from this.
+ */
+function decodeEntities(value) {
+  if (typeof value !== 'string' || !value.includes('&')) return typeof value === 'string' ? value : '';
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+  return value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, body) => {
+    if (body[0] !== '#') return named[body.toLowerCase()] ?? entity;
+    const code = body[1] === 'x' || body[1] === 'X' ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
+    return Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+  });
 }
 
 /**
